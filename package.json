@@ -1,6 +1,6 @@
 {
   "name": "xove-dashboard",
-  "version": "0.4.1",
+  "version": "0.4.5",
   "description": "Turn your home tab into a customizable dashboard for capturing tasks, tracking projects, and reviewing your note activity.",
   "main": "main.js",
   "private": true,
@@ -9,6 +9,8 @@
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "build:js": "node esbuild.config.mjs production",
+    "check": "npm run typecheck && npm run lint && npm run build:js && npm run test",
+    "lint": "eslint .",
     "typecheck": "tsc -noEmit -skipLibCheck",
     "test": "tsx --test src/data/pomoStats.test.ts src/data/heatmapModel.test.ts src/data/dashboardStore.test.ts src/data/taskLogic.test.ts src/data/taskParseCore.test.ts src/data/virtualList.test.ts"
   },

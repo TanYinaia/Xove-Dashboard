@@ -7,6 +7,8 @@
 export type TaskStatus = '待办' | '进行中' | '已阻塞' | '已完成' | '已取消';
 export type TaskPriority = '重要且紧急' | '重要不紧急' | '紧急不重要' | '不重要不紧急';
 export type TaskType = '普通' | '重复';
+/** 任务归属：project = 项目任务（参与阶段/状态体系）；todo = 独立 TODO（只有任务时间，没有状态/开始/截止） */
+export type TaskKind = 'project' | 'todo';
 
 export type NodeState = 'todo' | 'done' | 'skip';
 export interface DailyNode { s: NodeState; n: string; }
@@ -21,6 +23,8 @@ export interface RepeatRule {
 export interface TaskItem {
 	id: string;              // file path relative to vault root
 	content: string;         // filename (without .md)
+	/** 任务归属：项目任务 or 独立 TODO；所有项目逻辑必须先看这个字段 */
+	kind: TaskKind;
 	status: TaskStatus;
 	priority: TaskPriority | null;
 	startDate: string | null;
@@ -39,6 +43,10 @@ export interface TaskItem {
 	remindDate: string | null; // next remind date YYYY-MM-DD
 	parent: string;          // parent task name (父任务)
 	archived: boolean;       // 所属项目是否已归档（扫描时由项目 meta 注入）
+	/** 独立 TODO 的唯一任务时间（kind === 'todo' 时有效；不写入开始/截止日期） */
+	todoDate: string | null;
+	/** 独立 TODO 是否已完成（由 完成时间 推导，不使用项目状态字段） */
+	todoDone: boolean;
 	deps: string[];          // predecessor task names (前置任务) — drives the dependency graph
 }
 
@@ -204,11 +212,28 @@ export function taskFromFm(
 ): TaskItem {
 	const fileName = filePath.split('/').pop()?.replace(/\.md$/, '') || filePath;
 
-	const dueDate = getString(fm, '截止日期');
+	// TODO 标记：新文件写 `TODO: true`；老文件可能只有 状态/日期，由扫描 TODO 文件夹时
+	// 调用 asTodoTask() 统一归一化（见 taskStore.scanTodoTasks）。
+	const rawTodo = fm['TODO'];
+	const todoMarker = rawTodo === true || rawTodo === 'true' || rawTodo === '是';
+
+	const rawStartDate = getString(fm, '开始日期');
+	const rawDueDate = getString(fm, '截止日期');
 	const rawStatus = getString(fm, '状态') || '待办';
 	// Validate against known statuses; fall back to 待办 on unknown values.
-	const status: TaskStatus = (STATUS_LIST as string[]).includes(rawStatus) ? (rawStatus as TaskStatus) : '待办';
-	const isOverdue = !!dueDate && dueDate < today && !DONE_STATUSES.includes(status);
+	const parsedStatus: TaskStatus = (STATUS_LIST as string[]).includes(rawStatus) ? (rawStatus as TaskStatus) : '待办';
+	const completeTime = getString(fm, '完成时间');
+
+	// TODO 不参与项目状态体系：完成与否由 完成时间 推导，状态仅作为内存派生值。
+	const todoDone = todoMarker && (!!completeTime || parsedStatus === '已完成');
+	const status: TaskStatus = todoMarker ? (todoDone ? '已完成' : '待办') : parsedStatus;
+	const todoDate = todoMarker ? (getString(fm, '任务时间') ?? rawDueDate ?? rawStartDate) : null;
+	// TODO 只有单一任务时间，不保留开始/截止日期。
+	const startDate = todoMarker ? null : rawStartDate;
+	const dueDate = todoMarker ? null : rawDueDate;
+	const isOverdue = todoMarker
+		? !!todoDate && todoDate < today && !todoDone
+		: !!dueDate && dueDate < today && !DONE_STATUSES.includes(status);
 
 	// Priority: validate against known values; null if absent or unrecognized.
 	const rawPriority = getString(fm, '优先级');
@@ -216,33 +241,36 @@ export function taskFromFm(
 		? (rawPriority as TaskPriority)
 		: null;
 
-	// Type: validate against known values; fall back to 普通.
+	// Type: validate against known values; fall back to 普通. TODO 不参与重复任务体系。
 	const rawType = getString(fm, '类型') || '普通';
-	const type: TaskType = (TYPE_LIST as string[]).includes(rawType) ? (rawType as TaskType) : '普通';
+	const type: TaskType = todoMarker ? '普通' : (TYPE_LIST as string[]).includes(rawType) ? (rawType as TaskType) : '普通';
 
 	return {
 		id: filePath,
 		content: fileName,
+		kind: todoMarker ? 'todo' : 'project',
 		status,
 		priority,
-		startDate: getString(fm, '开始日期'),
+		startDate,
 		dueDate,
+		todoDate,
+		todoDone,
 		tags: (() => {
 			const t = getStringArray(fm, 'tags');
 			return t.length ? t : getStringArray(fm, '标签');
 		})(),
 		type,
-		repeatRule: (fm['重复规则'] as RepeatRule) || null,
+		repeatRule: todoMarker ? null : ((fm['重复规则'] as RepeatRule) || null),
 		reminder: getStringArray(fm, '提醒'),
 		notes: getString(fm, '备注') || '',
-		projectId,
+		projectId: todoMarker ? '' : projectId,
 		color: projectColor || '#3b82f6',
 		sourceFile: filePath,
 		isOverdue,
-		remindDate: getString(fm, '提醒日期'),
-		parent: getString(fm, '父任务') || '',
-		deps: getStringArray(fm, '前置任务'),
-		completeTime: getString(fm, '完成时间'),
+		remindDate: todoMarker ? null : getString(fm, '提醒日期'),
+		parent: todoMarker ? '' : (getString(fm, '父任务') || ''),
+		deps: todoMarker ? [] : getStringArray(fm, '前置任务'),
+		completeTime,
 		archived: false,
 		dailyNodes: (() => {
 			// Body block is the source of truth; fall back to legacy frontmatter.
@@ -250,6 +278,27 @@ export function taskFromFm(
 			return Object.keys(body).length ? body : parseDailyNodes(fm['每日节点']);
 		})(),
 	};
+}
+
+/** 把任意解析结果归一到独立 TODO 语义：单一任务时间、无状态/开始/截止/重复/父任务。
+ *  兼容老 TODO 文件（曾写入 状态 / 开始日期 / 截止日期），只在内存中清洗；写盘时再清理。 */
+export function asTodoTask(task: TaskItem, today: string = localTodayStr()): TaskItem {
+	const todoDate = task.todoDate ?? task.dueDate ?? task.startDate;
+	const done = task.todoDone || !!task.completeTime || task.status === '已完成';
+	task.kind = 'todo';
+	task.status = done ? '已完成' : '待办';
+	task.todoDone = done;
+	task.todoDate = todoDate;
+	task.startDate = null;
+	task.dueDate = null;
+	task.type = '普通';
+	task.repeatRule = null;
+	task.remindDate = null;
+	task.projectId = '';
+	task.parent = '';
+	task.deps = [];
+	task.isOverdue = !!todoDate && todoDate < today && !done;
+	return task;
 }
 
 /* ---- Project parser (frontmatter object -> ProjectInfo) ---- */

@@ -5,8 +5,8 @@ import type { TaskItem } from './taskParseCore.ts';
 
 function makeTask(id: string): TaskItem {
 	return {
-		id, content: id, status: '待办', priority: null,
-		startDate: null, dueDate: null, tags: [], type: '普通',
+		id, content: id, kind: 'project', status: '待办', priority: null,
+		startDate: null, dueDate: null, todoDate: null, todoDone: false, tags: [], type: '普通',
 		repeatRule: null, reminder: [], notes: '', completeTime: null,
 		dailyNodes: {}, projectId: 'p', color: '#fff', sourceFile: id,
 		isOverdue: false, remindDate: null, parent: '', deps: [],

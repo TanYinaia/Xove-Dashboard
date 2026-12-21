@@ -6,8 +6,8 @@ import { CardSettingsModal } from './CardSettingsModal';
 import { ConfirmModal } from './ConfirmModal';
 import { CountdownModal, defaultEventName, countdownModes } from './CountdownModal';
 import { TaskEditModal } from './TaskEditModal';
-import { TaskItem, ProjectInfo, TaskStatus, ProjectType, priorityWeight, NodeState, RepeatRule, serializeDailyNodesBlock, parseDailyNodesFromBody } from '../data/taskParser';
-import { TaskStore } from '../data/taskStore';
+import { TaskItem, ProjectInfo, TaskStatus, TaskPriority, ProjectType, priorityWeight, NodeState, RepeatRule, serializeDailyNodesBlock, parseDailyNodesFromBody } from '../data/taskParser';
+import { TaskStore, resolveTodoTaskFolder, todoTaskFolderCandidates } from '../data/taskStore';
 import { writeFrontmatter as fmWriteFrontmatter, yamlScalar } from '../data/frontmatterWriter';
 import type { ParseIssue } from '../data/parserDiagnostics';
 import { DashboardStore } from '../data/dashboardStore';
@@ -17,7 +17,7 @@ import { HeatmapSkyline, type SkylineOptions } from './HeatmapSkyline';
 import { summarizePomo } from '../data/pomoStats';
 import { FOCUS_WEEKS } from '../data/heatmapModel';
 import { PomoStatsBoard, type DashboardPage } from './PomoStats';
-import { fmtDate, todayStr, nowFmt, calcNextRemindDate, getTodayUniverse, getTodayTasks, isDoneToday, isSkipToday, overdueDays } from '../data/taskLogic';
+import { fmtDate, fmtMD, todayStr, nowFmt, calcNextRemindDate, getTodayUniverse, getTodayTasks, isDoneToday, isSkipToday, overdueDays, orderTasksWithParent, shouldAutoStartTask } from '../data/taskLogic';
 import { t, tArr, isEnglish } from '../i18n';
 import { UI_TEXT } from '../constants';
 
@@ -69,7 +69,7 @@ const RING_ANIM = {
 
 /** 把任意输入夹到合法的格数区间，非法值回退为 1 */
 function clampSpan(v: unknown): number {
-	const n = typeof v === 'number' ? Math.round(v) : parseInt(String(v ?? ''), 10);
+	const n = typeof v === 'number' ? Math.round(v) : parseInt(typeof v === 'string' ? v : '', 10);
 	if (!Number.isFinite(n) || n < 1) return 1;
 	return Math.min(MAX_SPAN, n);
 }
@@ -196,7 +196,6 @@ export class DashboardView extends ItemView {
 	public boardEl: HTMLElement | null = null;
 	private heatmapCard: HTMLElement | null = null;
 	private heatmapTimer: number | null = null;
-	private noiseId: number | null = null;
 	private pulseEls: { total: HTMLElement; pending: HTMLElement; today: HTMLElement; streak: HTMLElement } | null = null;
 	/** Vault Pulse 光标闪烁计时器（refreshPulse 重建前清理，避免反复开关累积） */
 	private pulseCaretTimer: number | null = null;
@@ -239,6 +238,10 @@ export class DashboardView extends ItemView {
 			e.stopPropagation();
 		}
 	};
+	/** 自动转「进行中」扫描进行中标记，避免同一轮重复写文件 */
+	private adAutoStarting = false;
+	/** TODO 卡片是否翻到背面（查看全部 TODO）；刷新卡片时保留翻转状态 */
+	private adTodoFlipped = false;
 
 	// 首页模块注册表：将 7 张卡的渲染从硬编码顺序统一为「注册表驱动 + settings.homeModules 排序/显隐」
 	private homeModules: HomeModule[] = [
@@ -368,6 +371,7 @@ export class DashboardView extends ItemView {
 		const refreshAll = () => {
 			this.taskStore.invalidate();
 			void this.updatePulse();
+			void this.autoStartDueTasks();
 			if (this.currentPage === 'project') {
 				void this.projectBoard.refresh();
 			} else if (this.currentPage === 'opportunity') {
@@ -417,7 +421,7 @@ export class DashboardView extends ItemView {
 			if (this.currentPage === 'home') this.refreshRecent();
 		}));
 
-		// 倒计时卡片定时自刷新：按日模式（剩余小时/分钟）必须周期更新；按年/按月只有跨天才会变化，
+		// 倒计时卡片定时自刷新：按日/按周模式（剩余小时 / 天数）需要周期更新；按年/按月只有跨天才会变化，
 		// 不做无谓重建（重建会收起正展开的下拉框、丢编辑态「比例」按钮）。
 		this.registerInterval(window.setInterval(() => {
 			if (this.currentPage !== 'home' || !this.boardEl) return;
@@ -425,17 +429,18 @@ export class DashboardView extends ItemView {
 			const list = this.plugin.settings.countdown ?? [];
 			if (!list.length) return;
 			const dayChanged = todayStr() !== this.adCdLastDay;
-			if (!dayChanged && !list.some((c) => c?.mode === 'day')) return;
+			const needsTick = list.some((c) => c?.mode === 'day' || c?.mode === 'week');
+			if (!dayChanged && !needsTick) return;
 			this.adCdLastDay = todayStr();
 			for (let i = 0; i < list.length; i++) {
-				if (dayChanged || list[i]!.mode === 'day') this.renderCountdownCard(board, i);
+				if (dayChanged || list[i].mode === 'day' || list[i].mode === 'week') this.renderCountdownCard(board, i);
 			}
 			if (this.adEditMode) this.injectCardResizeButtons();
 		}, 30000));
 
 		// Initial scan populates parse diagnostics asynchronously; refresh the
 		// banner warning once the first scans have completed.
-		window.setTimeout(() => this.refreshParseIssues(), 400);
+		window.setTimeout(() => { void this.autoStartDueTasks(); this.refreshParseIssues(); }, 400);
 		} catch (err) {
 			try {
 				const e = err instanceof Error ? err : new Error(String(err));
@@ -447,7 +452,6 @@ export class DashboardView extends ItemView {
 	}
 
 	async onClose(): Promise<void> {
-		if (this.noiseId) { window.cancelAnimationFrame(this.noiseId); this.noiseId = null; }
 		if (this.adRowHObs) { this.adRowHObs.disconnect(); this.adRowHObs = undefined; }
 		if (this.adHmObs) { this.adHmObs.disconnect(); this.adHmObs = undefined; this.adHmObsTarget = undefined; }
 		if (this.adLimitTimer !== null) { window.clearTimeout(this.adLimitTimer); this.adLimitTimer = null; }
@@ -574,12 +578,27 @@ export class DashboardView extends ItemView {
 	private getVaultNoteCounts(): Map<string, number> {
 		const counts = new Map<string, number>();
 		const files = this.app.vault.getMarkdownFiles();
+		const excludeTaskNotes = !!this.plugin.settings.heatmapExcludeTaskNotes;
 		for (const file of files) {
+			if (excludeTaskNotes && this.isTaskNotePath(file.path)) continue;
 			const d = new Date(file.stat.ctime);
 			const key = fmtDate(d);
 			counts.set(key, (counts.get(key) ?? 0) + 1);
 		}
 		return counts;
+	}
+
+	/** 是否为插件创建的任务笔记：项目文件夹内非 project-*.md 的笔记，或 TODO 文件夹内的笔记 */
+	private isTaskNotePath(path: string): boolean {
+		const s = this.plugin.settings;
+		const projectRoot = (s.projectsFolder || '').replace(/\/+$/, '');
+		if (projectRoot && path.startsWith(projectRoot + '/')) {
+			const name = path.split('/').pop() ?? '';
+			if (!name.startsWith('project-')) return true;
+		}
+		const inTodo = todoTaskFolderCandidates(s.projectsFolder, s.todoTaskFolder)
+			.some((root) => path === root || path.startsWith(root + '/'));
+		return inTodo;
 	}
 
 	private scheduleHeatmapRefresh(): void {
@@ -597,6 +616,10 @@ export class DashboardView extends ItemView {
 
 	/* ============================================================
 	   Noise background (canvas grain overlay)
+	   ------------------------------------------------------------
+	   噪点只是静态质感，不需要每帧重掷随机数。此前用 requestAnimationFrame
+	   持续重绘（约 30fps × 1024² 随机像素），即使切到别的 Tab 也会常驻消耗
+	   一颗 CPU 核心；改为打开视图时一次性绘制。
 	   ============================================================ */
 	private renderNoise(root: HTMLElement): void {
 		const canvas = root.createEl('canvas', { cls: 'ad-noise' });
@@ -619,21 +642,13 @@ export class DashboardView extends ItemView {
 		canvas.height = size;
 		// disable antialiasing for crisp pixel edges
 		ctx.imageSmoothingEnabled = false;
-		let frame = 0;
-		const draw = () => {
-			if (frame % 2 === 0) {
-				const img = ctx.createImageData(size, size);
-				const d = img.data;
-				for (let i = 0; i < d.length; i += 4) {
-					const v = Math.random() * 255;
-					d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 18;
-				}
-				ctx.putImageData(img, 0, 0);
-			}
-			frame++;
-			this.noiseId = window.requestAnimationFrame(draw);
-		};
-		this.noiseId = window.requestAnimationFrame(draw);
+		const img = ctx.createImageData(size, size);
+		const d = img.data;
+		for (let i = 0; i < d.length; i += 4) {
+			const v = Math.random() * 255;
+			d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 18;
+		}
+		ctx.putImageData(img, 0, 0);
 	}
 
 	/* ============================================================
@@ -812,17 +827,22 @@ export class DashboardView extends ItemView {
 		// 导航组：去哪看（主页 / 全部项目 / 机会点）
 		const navItems: Array<{ glyph: string; label: string; action: string; svg?: string }> = [
 			{ glyph: '\u2302', label: t('home.nav.home'), action: 'home', svg: ICON_home },
-			{ glyph: '\u203A', label: t('home.nav.allProjects'), action: 'all', svg: ICON_allProjects },
 		];
+		if (this.plugin.settings.projectsEnabled !== false) {
+			navItems.push({ glyph: '\u203A', label: t('home.nav.allProjects'), action: 'all', svg: ICON_allProjects });
+		}
 		if (this.plugin.settings.boardEnabled) {
 			navItems.push({ glyph: '\u25C8', label: this.plugin.settings.boardTitle || t('home.nav.board'), action: 'opportunity', svg: ICON_opportunity });
 		}
-		// 动作组：建什么（新建日记 / 新建任务 / 新建项目）
+		// 动作组：建什么（新建日记 / 新建任务 / 新建项目）。
+		// 「新建任务」「新建项目」属于项目功能：关闭项目功能后一并隐藏；新增 TODO 入口在 TODO 卡片上。
 		const actionItems: Array<{ glyph: string; label: string; action: string; svg?: string }> = [
 			{ glyph: '+', label: t('home.nav.newDiary'), action: 'diary', svg: ICON_newDiary },
-			{ glyph: '\u25A1', label: t('home.nav.newTask'), action: 'task', svg: ICON_newTask },
-			{ glyph: '\u25A3', label: t('home.nav.newProject'), action: 'project', svg: ICON_newProject },
 		];
+		if (this.plugin.settings.projectsEnabled !== false) {
+			actionItems.push({ glyph: '\u25A1', label: t('home.nav.newTask'), action: 'task', svg: ICON_newTask });
+			actionItems.push({ glyph: '\u25A3', label: t('home.nav.newProject'), action: 'project', svg: ICON_newProject });
+		}
 
 		const makeBtn = (it: { glyph: string; label: string; action: string; svg?: string }, extraCls = ''): HTMLElement => {
 			const btn = nav.createEl('button', { cls: 'ad-toolbar__btn' + (extraCls ? ' ' + extraCls : '') });
@@ -945,8 +965,13 @@ export class DashboardView extends ItemView {
 			const b = actions.createEl('button', { cls: 'ad-guide__btn', text: label });
 			b.addEventListener('click', fn);
 		};
-		mk(t('home.guideNewProject'), () => void this.createProjectFile());
-		mk(t('home.guideNewTask'), () => void this.openTaskModal(this.selectedProject ?? undefined));
+		const projectsEnabled = this.plugin.settings.projectsEnabled !== false;
+		if (projectsEnabled) {
+			mk(t('home.guideNewProject'), () => void this.createProjectFile());
+			mk(t('home.guideNewTask'), () => void this.openTaskModal(this.selectedProject ?? undefined));
+		} else {
+			mk(t('home.nav.newTodo'), () => void this.openTodoModal());
+		}
 		mk(t('home.guideNewDiary'), () => void this.createDiary());
 	}
 
@@ -1116,7 +1141,7 @@ export class DashboardView extends ItemView {
 		const pad = (n: number) => String(n).padStart(2, '0');
 		const WK_SHORT = tArr('status.weekShort');
 		const WK_FULL = tArr('status.weekLong');
-		const meridiem = tArr('status.amPm')[d.getHours() < 12 ? 0 : 1]!;
+		const meridiem = tArr('status.amPm')[d.getHours() < 12 ? 0 : 1];
 		const h12 = d.getHours() % 12 || 12;
 		// 支持的命名占位符（一次性正则替换，避免 DD 与 ddd/dddd 互相串扰）。
 		// YYYY 年 / MM 月(2位) / MMM 月缩写(如 8月) / DD 日(2位)
@@ -1124,10 +1149,10 @@ export class DashboardView extends ItemView {
 		// HH 24小时 / hh 12小时 / mm 分 / ss|SS 秒 / A 上午·下午
 		const map: Record<string, string> = {
 			YYYY: String(d.getFullYear()),
-			MMM: tArr('status.months')[d.getMonth()]!,
+			MMM: tArr('status.months')[d.getMonth()],
 			MM: pad(d.getMonth() + 1),
-			dddd: WK_FULL[d.getDay()]!,
-			ddd: WK_SHORT[d.getDay()]!,
+			dddd: WK_FULL[d.getDay()],
+			ddd: WK_SHORT[d.getDay()],
 			DD: pad(d.getDate()),
 			HH: pad(d.getHours()),
 			hh: pad(h12),
@@ -1149,6 +1174,19 @@ export class DashboardView extends ItemView {
 	async toggleTask(task: TaskItem, row: HTMLElement): Promise<void> {
 		const file = this.app.vault.getAbstractFileByPath(task.sourceFile);
 		if (!(file instanceof TFile)) return;
+
+		// 独立 TODO：完成状态只写 完成时间，不写项目状态字段
+		if (task.kind === 'todo') {
+			const nextDone = !task.todoDone;
+			const now = nowFmt();
+			await this.writeTodoField(task, { '\u5B8C\u6210\u65F6\u95F4': nextDone ? now : null });
+			task.todoDone = nextDone;
+			task.status = nextDone ? '\u5DF2\u5B8C\u6210' : '\u5F85\u529E';
+			task.completeTime = nextDone ? now : null;
+			row.toggleClass('is-done', nextDone);
+			void this.refreshRelevant();
+			return;
+		}
 
 		// Repeat task.
 		if (task.type === '\u91CD\u590D') {
@@ -1259,6 +1297,26 @@ export class DashboardView extends ItemView {
 		await this.writeFrontmatter(file, { [fieldKey]: value });
 	}
 
+	/** TODO 专属写入：只保留 TODO 体系字段，并顺手清理历史遗留的项目任务字段。 */
+	private async writeTodoField(task: TaskItem, updates: Record<string, string | null>): Promise<void> {
+		if (!task.sourceFile) return;
+		const file = this.app.vault.getAbstractFileByPath(task.sourceFile);
+		if (!(file instanceof TFile)) return;
+		await this.writeFrontmatter(file, {
+			'TODO': 'true',
+			...updates,
+			'\u72B6\u6001': null,
+			'\u5F00\u59CB\u65E5\u671F': null,
+			'\u622A\u6B62\u65E5\u671F': null,
+			'\u9879\u76EE': null,
+			'\u7236\u4EFB\u52A1': null,
+			'\u524D\u7F6E\u4EFB\u52A1': null,
+			'\u7C7B\u578B': null,
+			'\u91CD\u590D\u89C4\u5219': null,
+			'\u63D0\u9192\u65E5\u671F': null,
+		});
+	}
+
 	/** Postpone task by one day (spec section VIII.3) */
 	private async postponeTask(task: TaskItem): Promise<void> {
 		const shift = (iso: string): string => {
@@ -1266,6 +1324,16 @@ export class DashboardView extends ItemView {
 			d.setDate(d.getDate() + 1);
 			return fmtDate(d);
 		};
+		if (task.kind === 'todo') {
+			const newDate = shift(task.todoDate || todayStr());
+			await this.writeTodoField(task, { '\u4EFB\u52A1\u65F6\u95F4': newDate });
+			task.todoDate = newDate;
+			task.isOverdue = newDate < todayStr();
+			this.showToast(t('home.taskPostponed'));
+			void this.refreshRelevant();
+			return;
+		}
+
 		const isRecurring = task.type === '\u91CD\u590D';
 
 		if (isRecurring) {
@@ -1440,6 +1508,51 @@ export class DashboardView extends ItemView {
 		return null;
 	}
 
+	/** 打开「新增 TODO」弹窗（TODO 独立结构，不属于任何项目） */
+	private async openTodoModal(): Promise<void> {
+		const { TodoModal } = await import('./TodoModal');
+		new TodoModal({
+			app: this.app,
+			onSave: (data) => void this.createTodoFile(data.title, data.date, data.priority),
+		}).open();
+	}
+
+	/** 在独立 TODO 文件夹中创建任务笔记（不写「项目」字段） */
+	private async createTodoFile(title: string, date: string, priority: string): Promise<void> {
+		const folderPath = resolveTodoTaskFolder(this.plugin.settings.projectsFolder, this.plugin.settings.todoTaskFolder);
+		await this.ensureFolder(folderPath);
+		const safeTitle = title.replace(/[*"/<>:|?\\]/g, '-');
+		const filePath = `${folderPath}/${safeTitle}.md`;
+		if (this.app.vault.getAbstractFileByPath(filePath)) {
+			this.showToast(t('home.fileExists', { name: safeTitle }));
+			return;
+		}
+		const day = date || todayStr();
+		// 独立 TODO 使用专属数据模型：TODO 标记 + 单一任务时间；
+		// 不写 状态 / 开始日期 / 截止日期 / 项目 / 类型（不参与项目阶段与状态体系）。
+		const lines: string[] = [
+			'---',
+			`TODO: true`,
+			`优先级: ${yamlScalar(priority)}`,
+			`任务时间: ${yamlScalar(day)}`,
+			`tags: ["TODO"]`,
+			`提醒: []`,
+			`备注: `,
+			'---',
+			'',
+			`# ${title}`,
+			'',
+		];
+		try {
+			await this.app.vault.create(filePath, lines.join('\n'));
+			this.showToast(t('home.todoCreated'));
+			void this.refreshRelevant();
+		} catch (err) {
+			console.error('createTodoFile failed', err);
+			this.showToast(t('home.taskCreateFailed', { name: title, error: err instanceof Error ? err.message : String(err) }));
+		}
+	}
+
 	/** Create a new task file with Chinese frontmatter */
 	private async createTaskFile(
 		title: string,
@@ -1611,10 +1724,24 @@ export class DashboardView extends ItemView {
 		return await this.taskStore.scanAllProjects();
 	}
 
+	/** 按「全部项目」侧栏持久化的顺序（poProjectOrder）排序；不在顺序表中的新项目排最后 */
+	private sortByProjectOrder(projects: ProjectInfo[]): ProjectInfo[] {
+		const order = this.plugin.settings.poProjectOrder;
+		if (!order || order.length === 0) return projects;
+		return [...projects].sort((a, b) => {
+			const ia = order.indexOf(a.name);
+			const ib = order.indexOf(b.name);
+			const wa = ia < 0 ? Number.MAX_SAFE_INTEGER : ia;
+			const wb = ib < 0 ? Number.MAX_SAFE_INTEGER : ib;
+			return wa - wb;
+		});
+	}
+
 	/** Open TaskModal for creating a new task */
 	private async openTaskModal(defaultProject?: string): Promise<void> {
 		const { TaskModal } = await import('./TaskModal');
-		const projects = await this.taskStore.scanAllProjects();
+		// 项目下拉：排除已归档项目，顺序与「全部项目」侧栏保持一致
+		const projects = this.sortByProjectOrder((await this.taskStore.scanAllProjects()).filter((p) => !p.archived));
 		const allTasks = await this.taskStore.scanAllTasks();
 
 		new TaskModal({
@@ -1649,7 +1776,9 @@ export class DashboardView extends ItemView {
 /** Open TaskModal with a pre-filled parent task */
 	async openTaskModalWithParent(parentName: string, projectName: string): Promise<void> {
 		const { TaskModal } = await import('./TaskModal');
-		const projects = await this.taskStore.scanAllProjects();
+		// 项目下拉：排除已归档项目（默认项目例外——在已归档项目下补建子任务时仍需可选），顺序与「全部项目」一致
+		const scanned = await this.taskStore.scanAllProjects();
+		const projects = this.sortByProjectOrder(scanned.filter((p) => !p.archived || p.name === projectName));
 		const allTasks = await this.taskStore.scanAllTasks();
 
 		new TaskModal({
@@ -1740,8 +1869,9 @@ export class DashboardView extends ItemView {
 		opts?: { onlyLive?: boolean; allTasks?: TaskItem[] },
 	): Promise<void> {
 		const configs = this.plugin.settings.homeModules ?? [];
+		const projectsEnabled = this.plugin.settings.projectsEnabled !== false;
 		const enabled = configs
-			.filter((m) => m.enabled && this.homeModules.some((x) => x.id === m.id))
+			.filter((m) => m.enabled && (m.id !== 'projects' || projectsEnabled) && this.homeModules.some((x) => x.id === m.id))
 			.sort((a, b) => a.order - b.order);
 
 		const enabledTokens = enabled
@@ -1794,15 +1924,15 @@ export class DashboardView extends ItemView {
 			if (opts?.onlyLive && isStaticUnit(u)) {
 				// 已存在的静态卡纳入排序序列（不创建、不清空）；缺失的留给下一次完整渲染
 				const sEl = (u.cdIdx !== undefined
-					? board.querySelector(`${sel}[data-cd-idx="${u.cdIdx}"]`)
-					: board.querySelector(sel)) as HTMLElement | null;
+					? board.querySelector<HTMLElement>(`${sel}[data-cd-idx="${u.cdIdx}"]`)
+					: board.querySelector<HTMLElement>(sel));
 				if (sEl) shells.push(sEl);
 				continue;
 			}
-			let el = board.querySelector(sel) as HTMLElement | null;
+			let el = board.querySelector<HTMLElement>(sel);
 			// 倒计时多实例：同一 class 有多张卡，必须按 data-cd-idx 精确命中，否则会全命中第一张
 			if (u.cdIdx !== undefined && el) {
-				const exact = board.querySelector(`${sel}[data-cd-idx="${u.cdIdx}"]`) as HTMLElement | null;
+				const exact = board.querySelector<HTMLElement>(`${sel}[data-cd-idx="${u.cdIdx}"]`);
 				if (exact) { el = exact; el.empty(); } else { el = null; }
 			} else if (el) {
 				el.empty();
@@ -1846,7 +1976,7 @@ export class DashboardView extends ItemView {
 				console.error('[Dashboard] 卡片渲染失败: ' + u.mod.id, err);
 			}
 			// 内容渲染可能重建了卡片，比例/标识需要复位一次（幂等）
-			const cardEl = board.querySelector(DashboardView.cardSel(u.mod.cardCls)) as HTMLElement | null;
+			const cardEl = board.querySelector<HTMLElement>(DashboardView.cardSel(u.mod.cardCls));
 			if (cardEl) {
 				cardEl.setAttribute('data-mod', u.mod.id);
 				const cfg = this.plugin.settings.homeModules?.find((m) => m.id === u.mod.id);
@@ -1928,8 +2058,12 @@ export class DashboardView extends ItemView {
 				else this.dashboardEl.appendChild(nav);
 			}
 		}
-		// 2) 看板被关闭且当前正停在看板页 → 切回主页
+		// 2) 看板 / 项目功能被关闭且当前正停在对应页面 → 切回主页
 		if (!this.plugin.settings.boardEnabled && this.currentPage === 'opportunity') {
+			void this.showDashboard();
+			return;
+		}
+		if (this.plugin.settings.projectsEnabled === false && this.currentPage === 'project') {
 			void this.showDashboard();
 			return;
 		}
@@ -1959,7 +2093,7 @@ export class DashboardView extends ItemView {
 		// （例如先按 4 列算，使 projects/heatmap 这类 MIN_COLS=2 卡被钉成 2 列），
 		// 等视图真正布局完成、auto-fill 算出最终（可能只有 1~2 列）后再 reapplySpans，
 		// 让它们在该窄则窄、整卡满宽可读，避免被压成竖条。
-		requestAnimationFrame(() => this.updateRowH());
+		window.requestAnimationFrame(() => this.updateRowH());
 	}
 
 	/** 响应式布局中枢：按板面（= Obsidian 窗格）实际宽度算出列数并写入 --ad-cols，
@@ -2021,7 +2155,7 @@ export class DashboardView extends ItemView {
 		if ((e.target as HTMLElement).closest('.ad-card__resize')) return;
 		const board = this.boardEl;
 		if (!board) return;
-		const target = (e.target as HTMLElement).closest('.ad-card') as HTMLElement | null;
+		const target = (e.target as HTMLElement).closest<HTMLElement>('.ad-card');
 		// 表单控件内的按下不进入编辑态（如快速捕捉文本框）
 		if ((e.target as HTMLElement).closest('input, textarea, button, select, a')) {
 			if (!this.adEditMode) return;
@@ -2079,7 +2213,7 @@ export class DashboardView extends ItemView {
 	private onBoardContextMenu(e: MouseEvent): void {
 		// 右键菜单仅作用于首页卡片；项目/机会点页直接放行系统右键菜单
 		if (this.currentPage !== 'home') return;
-		const card = (e.target as HTMLElement).closest('.ad-card') as HTMLElement | null;
+		const card = (e.target as HTMLElement).closest<HTMLElement>('.ad-card');
 		if (!card) return;
 		const modId = card.getAttribute('data-mod') ?? '';
 		if (!modId) return;
@@ -2187,7 +2321,7 @@ export class DashboardView extends ItemView {
 		const cols = card.style.getPropertyValue('--cols') || '1';
 		const rows = card.style.getPropertyValue('--rows') || '1';
 		// 占位符：保留当前卡片在网格中的尺寸与槽位，其余卡片据此让位
-		const ph = document.createElement('div');
+		const ph = createDiv();
 		ph.className = 'ad-ph';
 		ph.style.setProperty('--cols', cols);
 		ph.style.setProperty('--rows', rows);
@@ -2280,8 +2414,8 @@ export class DashboardView extends ItemView {
 		const x = ds.lastX;
 		const y = ds.lastY;
 		const cards = Array.from(
-			board.querySelectorAll('.ad-card:not(.ad-card--dragging)'),
-		) as HTMLElement[];
+			board.querySelectorAll<HTMLElement>('.ad-card:not(.ad-card--dragging)'),
+		);
 
 		let ref: HTMLElement | null = null;
 		for (const c of cards) {
@@ -2623,7 +2757,7 @@ export class DashboardView extends ItemView {
 
 	/** 缩放过程中在卡片中央显示当前比例，如「2×1」 */
 	private showResizeBadge(card: HTMLElement, cols: number, rows: number): void {
-		let badge = card.querySelector('.ad-card__ratio') as HTMLElement | null;
+		let badge = card.querySelector<HTMLElement>('.ad-card__ratio');
 		if (!badge) badge = card.createDiv({ cls: 'ad-card__ratio' });
 		badge.setText(`${cols} × ${rows}`);
 	}
@@ -2705,7 +2839,7 @@ export class DashboardView extends ItemView {
 			}
 		}
 		// 就近定位到该卡片的「⤢」手柄旁（需先入 DOM 才能量到菜单尺寸）
-		this.placeNearAnchor(menu, cardEl.querySelector('.ad-card__resize') as HTMLElement | null);
+		this.placeNearAnchor(menu, cardEl.querySelector<HTMLElement>('.ad-card__resize'));
 	}
 
 	/** 非法比例格的拒绝反馈：红色抖动一次 */
@@ -2798,6 +2932,8 @@ export class DashboardView extends ItemView {
 		this.taskStore.invalidate();
 		// Auto-close recurring tasks that have passed their end-date bound before re-rendering.
 		void this.closeRecurringIfExpired();
+		// 已到任务日期的「待办」自动转为「进行中」
+		void this.autoStartDueTasks();
 		if (this.currentPage === 'project') {
 			void this.projectBoard.refresh();
 		} else if (this.currentPage === 'opportunity') {
@@ -2830,15 +2966,77 @@ export class DashboardView extends ItemView {
 		}
 	}
 
+	/** 已到任务日期的「待办」任务自动转为「进行中」；今日节点已完成/不做的不处理。 */
+	private async autoStartDueTasks(): Promise<void> {
+		if (this.adAutoStarting) return;
+		this.adAutoStarting = true;
+		try {
+			const tasks = await this.taskStore.scanAllTasks();
+			const today = todayStr();
+			let changed = false;
+			for (const task of tasks) {
+				// TODO 不参与项目状态体系，不会被自动置为「进行中」
+				if (task.kind === 'todo') continue;
+				if (!shouldAutoStartTask(task, today)) continue;
+				await this.writeTaskField(task, '\u72B6\u6001', '\u8FDB\u884C\u4E2D');
+				task.status = '\u8FDB\u884C\u4E2D';
+				changed = true;
+			}
+			if (changed) this.taskStore.invalidate();
+		} catch (err) {
+			console.error('[Dashboard] auto start due tasks failed', err);
+		} finally {
+			this.adAutoStarting = false;
+		}
+	}
+
 	/* ============================================================
 	   TODO — async, reads real tasks from vault
 	   ============================================================ */
+	/** 项目功能关闭时，主页任务类卡片只展示 TODO（TODO 文件夹）任务。 */
+	private filterHomeTasks(tasks: TaskItem[]): TaskItem[] {
+		if (this.plugin.settings.projectsEnabled !== false) return tasks;
+		return tasks.filter((t) => t.kind === 'todo');
+	}
+
 	private async renderTodo(board: HTMLElement, allTasks?: TaskItem[]): Promise<void> {
-		const tasks = allTasks ?? await this.taskStore.scanAllTasks();
+		const tasks = this.filterHomeTasks(allTasks ?? await this.taskStore.scanAllTasks());
 		const card = this.getOrCreateCard(board, 'ad-card ad-b-todo');
-		const summary = card.createSpan({ cls: 'ad-card__hint' });
-		this.cardHead(card, '\u25CE', 'TODO', undefined, summary);
-		const list = card.createDiv({ cls: 'ad-todo' });
+		// 保留翻转状态：数据刷新重建卡片内容时，仍停留在当前这一面
+		card.classList.toggle('is-flipped', this.adTodoFlipped);
+
+		const flip = card.createDiv({ cls: 'ad-todo-flip' });
+		const front = flip.createDiv({ cls: 'ad-todo-face ad-todo-face--front' });
+		const back = flip.createDiv({ cls: 'ad-todo-face ad-todo-face--back' });
+
+		const toggleFlip = (): void => {
+			this.adTodoFlipped = !this.adTodoFlipped;
+			card.classList.toggle('is-flipped', this.adTodoFlipped);
+		};
+		const makeFlipLink = (parent: HTMLElement, label: string): void => {
+			const el = parent.createSpan({
+				cls: 'ad-card__link',
+				text: label,
+				attr: { role: 'button', tabindex: '0' },
+			});
+			el.addEventListener('click', toggleFlip);
+			el.addEventListener('keydown', (e) => {
+				if (e.key !== 'Enter' && e.key !== ' ') return;
+				e.preventDefault();
+				toggleFlip();
+			});
+		};
+
+		// ── 正面：今日 TODO ─────────────────────────────────────
+		const headRight = front.createDiv({ cls: 'ad-card__head-right' });
+		const addBtn = headRight.createEl('button', {
+			cls: 'ad-card__add',
+			text: '+',
+			attr: { 'aria-label': t('home.nav.newTodo'), 'data-tooltip-position': 'top' },
+		});
+		addBtn.addEventListener('click', () => void this.openTodoModal());
+		makeFlipLink(headRight, t('home.todoViewAll'));
+		this.cardHead(front, '\u25CE', 'TODO', undefined, headRight);
 
 		try {
 			// 「完成后不消失」开关：开启时已完成任务保留在列表中，以变灰 + 删除线展示
@@ -2846,90 +3044,252 @@ export class DashboardView extends ItemView {
 			const today = todayStr();
 			const todayTasks = getTodayTasks(tasks, today, keepDone);
 
-			// 视为「已完成」的行：状态已完成，或重复任务在今日完成推进（默认推进后仍保留待办状态，
-			// 但画布上用变灰呈现），或多日任务今日节点已打卡。用于排序沉底与 is-done 样式。
-			const isDoneRow = (t: TaskItem): boolean => {
-				if (t.status === '\u5DF2\u5B8C\u6210') return true;
-				if (t.type === '\u91CD\u590D' && !!t.completeTime && t.completeTime.startsWith(today)) return true;
-				const node = t.dailyNodes && t.dailyNodes[today];
-				return !!node && node.s === 'done';
-			};
+			if (todayTasks.length === 0) {
+				this.renderEmpty(front, {
+					icon: '\u25CE',
+					title: t('home.todoCardEmptyTitle'),
+					hint: t('home.todoCardEmptyHint'),
+					actionLabel: t('home.todoCardEmptyAction'),
+					onAction: () => void this.openTodoModal(),
+				});
+			} else {
+				const list = front.createDiv({ cls: 'ad-todo' });
 
-			// Sort: 已完成沉底（仅开启保留时才有已完成行）、逾期优先、再按优先级
-			const sorted = todayTasks.sort((a, b) => {
-				const aDone = isDoneRow(a);
-				const bDone = isDoneRow(b);
-				if (aDone !== bDone) return aDone ? 1 : -1;
-				if (a.isOverdue && !b.isOverdue) return -1;
-				if (!a.isOverdue && b.isOverdue) return 1;
-				return priorityWeight(a.priority) - priorityWeight(b.priority);
-			});
+				// 视为「已完成」的行：状态已完成，或重复任务在今日完成推进（默认推进后仍保留待办状态，
+				// 但画布上用变灰呈现），或多日任务今日节点已打卡。用于排序沉底与 is-done 样式。
+				const isDoneRow = (t: TaskItem): boolean => {
+					if (t.status === '\u5DF2\u5B8C\u6210') return true;
+					if (t.type === '\u91CD\u590D' && !!t.completeTime && t.completeTime.startsWith(today)) return true;
+					const node = t.dailyNodes && t.dailyNodes[today];
+					return !!node && node.s === 'done';
+				};
 
-			sorted.forEach((task) => {
-				const isDone = isDoneRow(task);
-				const row = list.createDiv({ cls: 'ad-todo__item' + (isDone ? ' is-done' : '') + (task.isOverdue ? ' is-overdue' : '') });
-
-				// Circle click → toggle task (handles repeat tasks)
-				const check = row.createSpan({ cls: 'ad-todo__check' });
-				check.addEventListener('click', (e) => {
-					e.stopPropagation();
-					void this.toggleTask(task, row);
+				// Sort: 已完成沉底（仅开启保留时才有已完成行）、逾期优先、再按优先级
+				const sorted = todayTasks.sort((a, b) => {
+					const aDone = isDoneRow(a);
+					const bDone = isDoneRow(b);
+					if (aDone !== bDone) return aDone ? 1 : -1;
+					if (a.isOverdue && !b.isOverdue) return -1;
+					if (!a.isOverdue && b.isOverdue) return 1;
+					return priorityWeight(a.priority) - priorityWeight(b.priority);
 				});
 
-		// Text click → open edit modal
-		const text = row.createSpan({ cls: 'ad-todo__text', text: task.content });
-		text.addEventListener('click', () => {
-			this.openTaskEditModal(task);
-		});
+				const ordered = orderTasksWithParent(sorted);
+				for (const { task, depth, childCount, parentName } of ordered) {
+					const isDone = isDoneRow(task);
+					const rowCls = 'ad-todo__item'
+						+ (isDone ? ' is-done' : '')
+						+ (task.isOverdue ? ' is-overdue' : '')
+						+ (depth > 0 ? ' is-child' : '');
+					const rowAttr: Record<string, string> = { 'data-kind': task.kind };
+					if (depth > 0) {
+						rowAttr['data-depth'] = String(Math.min(depth, 3));
+						rowAttr.title = t('home.childOf', { name: parentName });
+					}
+					const row = list.createDiv({ cls: rowCls, attr: rowAttr });
 
-		// Tag with priority
-			// 优先级标签：纯文本无 emoji（不显示 🔴🟡🔵⚪ 圆点），胶囊样式参考本周待办的紧急标签（ad-wo__urg）
-			const prioLabel = task.priority ? UI_TEXT.prioText(task.priority) : t('common.notSet');
-			row.createSpan({ cls: 'ad-todo__tag', text: prioLabel, attr: { 'data-prio': task.priority || '' } });
+					// Circle click → toggle task (handles repeat tasks)
+					const check = row.createSpan({ cls: 'ad-todo__check' });
+					check.addEventListener('click', (e) => {
+						e.stopPropagation();
+						void this.toggleTask(task, row);
+					});
 
-				// Right-click context menu
-				row.addEventListener('contextmenu', (e) => {
-				e.preventDefault();
-				e.stopPropagation();
-				const menu = new Menu();
-			menu.addItem((item) => {
-				item.setTitle(t('home.editTask')).setIcon('pencil').onClick(() => this.openTaskEditModal(task));
-			});
-				menu.addItem((item) => {
-					item.setTitle(t('home.postponeDay')).setIcon('calendar').onClick(() => void this.postponeTask(task));
-				});
-				menu.addSeparator();
-			menu.addItem((item) => {
-				item.setTitle(t('common.delete')).setIcon('trash').onClick(() => void this.deleteTask(task));
-			});
-			// Multi-day tasks: daily node check-in via edit modal
-			if (task.startDate && task.dueDate && task.startDate !== task.dueDate) {
-				menu.addSeparator();
-				menu.addItem((item) => {
-					item.setTitle(t('home.todayDone')).setIcon('check').onClick(() => this.openTaskEditModal(task, 'done'));
-				});
-				menu.addItem((item) => {
-					item.setTitle(t('home.todaySkip')).setIcon('x').onClick(() => this.openTaskEditModal(task, 'skip'));
-				});
+					// Text click → open edit modal
+					const text = row.createSpan({ cls: 'ad-todo__text', text: task.content });
+					text.addEventListener('click', () => {
+						this.openTaskEditModal(task);
+					});
+
+					// 子任务数量提示：父子关系一眼可见（紧凑写法，避免挤压窄卡片）
+					if (childCount > 0) {
+						row.createSpan({
+							cls: 'ad-todo__sub',
+							text: '\u21B3' + childCount,
+							attr: { 'aria-label': t('home.subtaskCount', { n: childCount }) },
+						});
+					}
+
+					// 优先级标签：纯文本无 emoji；点击直接弹出下拉菜单更换紧急程度
+					const prioLabel = task.priority ? UI_TEXT.prioText(task.priority) : t('common.notSet');
+					const prioTag = row.createSpan({
+						cls: 'ad-todo__tag',
+						text: prioLabel,
+						attr: {
+							'data-prio': task.priority || '',
+							role: 'button',
+							tabindex: '0',
+							'aria-label': t('home.changePriority'),
+							'data-tooltip-position': 'top',
+						},
+					});
+					prioTag.addEventListener('click', (e) => {
+						e.stopPropagation();
+						this.openPriorityMenu(prioTag, task, e);
+					});
+					prioTag.addEventListener('keydown', (e) => {
+						if (e.key !== 'Enter' && e.key !== ' ') return;
+						e.preventDefault();
+						e.stopPropagation();
+						this.openPriorityMenu(prioTag, task);
+					});
+
+					// Right-click context menu
+					row.addEventListener('contextmenu', (e) => {
+						e.preventDefault();
+						e.stopPropagation();
+						const menu = new Menu();
+						menu.addItem((item) => {
+							item.setTitle(t('home.editTask')).setIcon('pencil').onClick(() => this.openTaskEditModal(task));
+						});
+						menu.addItem((item) => {
+							item.setTitle(t('home.postponeDay')).setIcon('calendar').onClick(() => void this.postponeTask(task));
+						});
+						menu.addSeparator();
+						menu.addItem((item) => {
+							item.setTitle(t('common.delete')).setIcon('trash').onClick(() => void this.deleteTask(task));
+						});
+						// Multi-day tasks: daily node check-in via edit modal
+						if (task.startDate && task.dueDate && task.startDate !== task.dueDate) {
+							menu.addSeparator();
+							menu.addItem((item) => {
+								item.setTitle(t('home.todayDone')).setIcon('check').onClick(() => this.openTaskEditModal(task, 'done'));
+							});
+							menu.addItem((item) => {
+								item.setTitle(t('home.todaySkip')).setIcon('x').onClick(() => this.openTaskEditModal(task, 'skip'));
+							});
+						}
+						menu.showAtMouseEvent(e);
+					});
+				}
 			}
-				menu.showAtMouseEvent(e);
-				});
-			});
-
-			const universe = getTodayUniverse(tasks);
-			const doneCount = universe.filter((t) => isDoneToday(t)).length;
-			const skipCount = universe.filter((t) => isSkipToday(t)).length;
-			const totalForSummary = universe.length - skipCount;
-			summary.textContent = t('home.todoSummary', { done: doneCount, total: totalForSummary });
 		} catch {
-			summary.textContent = '0 / 0 done';
+			const list = front.createDiv({ cls: 'ad-todo' });
 			list.createDiv({ cls: 'ad-todo__empty', text: t('home.noTodayTasks') });
 		}
+
+		// ── 背面：全部 TODO ─────────────────────────────────────
+		this.renderTodoBack(back, tasks, toggleFlip);
+	}
+
+	/** 任务时间文本：重复任务取下次提醒日；多日任务显示起止，否则单日。 */
+	private todoTimeLabel(task: TaskItem): string {
+		if (task.kind === 'todo') return task.todoDate ? fmtMD(task.todoDate) : '\u2014';
+		if (task.type === '\u91CD\u590D' && task.remindDate) return fmtMD(task.remindDate);
+		if (task.startDate && task.dueDate && task.startDate !== task.dueDate) {
+			return fmtMD(task.startDate) + ' \u2013 ' + fmtMD(task.dueDate);
+		}
+		const d = task.dueDate || task.startDate;
+		return d ? fmtMD(d) : '\u2014';
+	}
+
+	/** 紧急度形状标记：形状与颜色双通道，避免只靠颜色区分四档。 */
+	private todoPriorityMark(priority: TaskPriority | null): string {
+		switch (priority) {
+			case '\u91CD\u8981\u4E14\u7D27\u6025': return '\u25B2';
+			case '\u91CD\u8981\u4E0D\u7D27\u6025': return '\u25CF';
+			case '\u7D27\u6025\u4E0D\u91CD\u8981':
+			case '\u4E0D\u91CD\u8981\u4E0D\u7D27\u6025': return '\u25BD';
+			default: return '\u2014';
+		}
+	}
+
+	/** TODO 卡片背面：全部 TODO 列表（名称 / 时间 / 优先级），点击行打开任务详情。 */
+	private renderTodoBack(face: HTMLElement, tasks: TaskItem[], onToggle: () => void): void {
+		const headRight = face.createDiv({ cls: 'ad-card__head-right' });
+		const backLink = headRight.createSpan({
+			cls: 'ad-card__link',
+			text: t('home.todoBack'),
+			attr: { role: 'button', tabindex: '0' },
+		});
+		backLink.addEventListener('click', onToggle);
+		backLink.addEventListener('keydown', (e) => {
+			if (e.key !== 'Enter' && e.key !== ' ') return;
+			e.preventDefault();
+			onToggle();
+		});
+		this.cardHead(face, '\u2261', t('home.todoAllTitle'), undefined, headRight);
+
+		const keepDone = !!this.plugin.settings.todoShowCompleted;
+		const rows = tasks
+			// 背面是「全部 TODO」：只列 kind === 'todo' 的独立 TODO，不含任何项目任务
+			.filter((task) => task.kind === 'todo')
+			.filter((task) => keepDone || (task.status !== '\u5DF2\u5B8C\u6210' && task.status !== '\u5DF2\u53D6\u6D88'))
+			.sort((a, b) => {
+				const aDone = a.status === '\u5DF2\u5B8C\u6210';
+				const bDone = b.status === '\u5DF2\u5B8C\u6210';
+				if (aDone !== bDone) return aDone ? 1 : -1;
+				const pa = priorityWeight(a.priority);
+				const pb = priorityWeight(b.priority);
+				if (pa !== pb) return pa - pb;
+				const da = a.dueDate || a.startDate || '';
+				const db = b.dueDate || b.startDate || '';
+				return da.localeCompare(db);
+			});
+
+		if (rows.length === 0) {
+			face.createDiv({ cls: 'ad-todo-back__empty', text: t('home.todoAllEmpty') });
+			return;
+		}
+
+		const list = face.createDiv({ cls: 'ad-todo ad-todo--all' });
+		for (const task of rows) {
+			const done = task.status === '\u5DF2\u5B8C\u6210';
+			const prio = task.priority || '';
+			const row = list.createDiv({
+				cls: 'ad-todo-back__item' + (done ? ' is-done' : ''),
+				attr: { 'data-prio': prio, 'data-prio-mark': this.todoPriorityMark(task.priority), 'data-kind': task.kind },
+			});
+			row.createSpan({ cls: 'ad-todo-back__bar', attr: { 'aria-hidden': 'true' } });
+			row.createSpan({
+				cls: 'ad-todo-back__mark',
+				text: this.todoPriorityMark(task.priority),
+				attr: { 'aria-hidden': 'true' },
+			});
+			row.createSpan({ cls: 'ad-todo-back__name', text: task.content });
+			row.createSpan({ cls: 'ad-todo-back__time', text: this.todoTimeLabel(task) });
+			row.createSpan({
+				cls: 'ad-todo__tag',
+				text: task.priority ? UI_TEXT.prioText(task.priority) : t('common.notSet'),
+				attr: { 'data-prio': task.priority || '' },
+			});
+			row.addEventListener('click', () => this.openTaskEditModal(task));
+		}
+	}
+
+	/** 点击 TODO 紧急度胶囊：弹出优先级下拉菜单，选择后直接写回源文件 */
+	private openPriorityMenu(anchor: HTMLElement, task: TaskItem, ev?: MouseEvent): void {
+		const menu = new Menu();
+		const levels: TaskPriority[] = ['重要且紧急', '重要不紧急', '紧急不重要', '不重要不紧急'];
+		for (const level of levels) {
+			menu.addItem((item) => item
+				.setTitle(UI_TEXT.prioText(level))
+				.setChecked(task.priority === level)
+				.onClick(() => void this.setTaskPriority(task, level, anchor)));
+		}
+		if (ev) {
+			menu.showAtMouseEvent(ev);
+		} else {
+			const rect = anchor.getBoundingClientRect();
+			menu.showAtPosition({ x: rect.left, y: rect.bottom });
+		}
+	}
+
+	/** 更新任务紧急程度（优先级）并即时刷新胶囊与列表排序 */
+	private async setTaskPriority(task: TaskItem, priority: TaskPriority, anchor: HTMLElement): Promise<void> {
+		if (task.priority === priority) return;
+		if (task.kind === 'todo') await this.writeTodoField(task, { '\u4F18\u5148\u7EA7': priority });
+		else await this.writeTaskField(task, '\u4F18\u5148\u7EA7', priority);
+		task.priority = priority;
+		anchor.setText(UI_TEXT.prioText(priority));
+		anchor.setAttribute('data-prio', priority);
+		this.showToast(t('modal.poPriorityUpdated', { priority: UI_TEXT.prioText(priority) }));
+		void this.refreshRelevant();
 	}
 
 	/* ---- Progress (dual ring, real task data) ---- */
 	private async renderProgress(board: HTMLElement, allTasks?: TaskItem[]): Promise<void> {
-		const tasks = allTasks ?? await this.taskStore.scanAllTasks();
+		const tasks = this.filterHomeTasks(allTasks ?? await this.taskStore.scanAllTasks());
 		const card = this.getOrCreateCard(board, 'ad-card ad-b-progress');
 		this.cardHead(card, '\u25D0', t('home.modules.progress'), 'today \u00B7 ring');
 		const dp = card.createDiv({ cls: 'ad-dp' });
@@ -2951,12 +3311,15 @@ export class DashboardView extends ItemView {
 		}
 
 		if (tasks.length === 0) {
+			const projectsEnabled = this.plugin.settings.projectsEnabled !== false;
 			this.renderEmpty(card, {
 				icon: '\u{1F3AF}',
 				title: t('home.todoEmptyTitle'),
-				hint: t('home.todoEmptyHint'),
-				actionLabel: t('home.todoEmptyAction'),
-				onAction: () => void this.openTaskModal(this.selectedProject ?? undefined),
+				hint: projectsEnabled ? t('home.todoEmptyHint') : t('home.todoCardEmptyHint'),
+				actionLabel: projectsEnabled ? t('home.todoEmptyAction') : t('home.todoCardEmptyAction'),
+				onAction: () => projectsEnabled
+					? void this.openTaskModal(this.selectedProject ?? undefined)
+					: void this.openTodoModal(),
 			});
 			return;
 		}
@@ -3043,19 +3406,19 @@ export class DashboardView extends ItemView {
 			if (!s) return;
 			s.value = val;
 			if (t < 1) {
-				s.raf = requestAnimationFrame(step);
+				s.raf = window.requestAnimationFrame(step);
 			} else {
 				s.value = to;
 				s.raf = 0;
 			}
 		};
-		if (state) state.raf = requestAnimationFrame(step);
+		if (state) state.raf = window.requestAnimationFrame(step);
 	}
 
 	/* ---- Weekly & Overdue ---- */
 	/* ---- Weekly & Overdue (real task data) ---- */
 	private async renderWeekly(board: HTMLElement, allTasks?: TaskItem[]): Promise<void> {
-		const tasks = allTasks ?? await this.taskStore.scanAllTasks();
+		const tasks = this.filterHomeTasks(allTasks ?? await this.taskStore.scanAllTasks());
 		const card = this.getOrCreateCard(board, 'ad-card ad-b-weekly');
 
 		// Header: calendar icon + title + overdue badge (right)
@@ -3083,9 +3446,13 @@ export class DashboardView extends ItemView {
 			// 「完成后不消失」开关：开启时本周待办同样保留已完成（变灰+删除线）
 			const keepDone = !!this.plugin.settings.todoShowCompleted;
 
+			// 任务日期：TODO 用单一任务时间，项目任务用截止/提醒日期
+			const dateOf = (t: TaskItem): string =>
+				t.kind === 'todo' ? (t.todoDate || '') : (t.dueDate || t.remindDate || '');
+
 			// ALL overdue tasks (even outside this week), sorted earliest-overdue first
 			const overdue = tasks.filter((t) => t.isOverdue);
-			overdue.sort((a, b) => (a.dueDate! < b.dueDate! ? -1 : a.dueDate! > b.dueDate! ? 1 : 0));
+			overdue.sort((a, b) => dateOf(a).localeCompare(dateOf(b)));
 
 	// This-week, non-overdue, not done — incl. multi-day tasks that span the week
 	const thisWeek = tasks.filter((t) => {
@@ -3097,6 +3464,12 @@ export class DashboardView extends ItemView {
 				return ct >= weekStartStr && ct < weekEndStr;
 			}
 			return false;
+		}
+		// 独立 TODO：只有单一任务时间，落在本周即展示
+		if (t.kind === 'todo') {
+			if (!t.todoDate) return false;
+			if (t.todoDate < today) return false; // overdue shown separately above
+			return t.todoDate < weekEndStr && t.todoDate >= weekStartStr;
 		}
 		// Recurring tasks: show when their next 提醒日期 falls within this week
 		if (t.type === '\u91CD\u590D' && t.remindDate) {
@@ -3110,7 +3483,7 @@ export class DashboardView extends ItemView {
 		// falls on next Monday or later out of "this week".
 		return start < weekEndStr && t.dueDate >= weekStartStr;
 	});
-			thisWeek.sort((a, b) => (a.dueDate! < b.dueDate! ? -1 : a.dueDate! > b.dueDate! ? 1 : 0));
+			thisWeek.sort((a, b) => dateOf(a).localeCompare(dateOf(b)));
 
 			// Overdue badge (hidden when 0)
 			if (overdue.length > 0) {
@@ -3154,11 +3527,11 @@ export class DashboardView extends ItemView {
 	private renderWeeklyRow(ul: HTMLElement, task: TaskItem, isOverdue: boolean): void {
 		const li = ul.createEl('li');
 		if (task.status === '\u5DF2\u5B8C\u6210') li.classList.add('is-done');
-		const due = task.dueDate || task.remindDate || '';
+		const due = task.kind === 'todo' ? (task.todoDate || '') : (task.dueDate || task.remindDate || '');
 		li.createSpan({ cls: 'ad-wo__date', text: due ? due.slice(5) : '\u2014' });
 		li.createSpan({ cls: 'ad-wo__text', text: task.content });
 		if (isOverdue) {
-			const days = overdueDays(task.dueDate);
+			const days = overdueDays(task.kind === 'todo' ? task.todoDate : task.dueDate);
 			li.createSpan({ cls: 'ad-wo__over', text: t('home.overdueDays', { n: days }) });
 			li.classList.add('is-overdue-row');
 		} else {
@@ -3205,6 +3578,17 @@ export class DashboardView extends ItemView {
 			this.showToast(t('home.taskDone'));
 			return;
 		}
+		// 独立 TODO：只记录完成时间，不写项目状态字段
+		if (task.kind === 'todo') {
+			const now = nowFmt();
+			await this.writeTodoField(task, { '\u5B8C\u6210\u65F6\u95F4': now });
+			task.todoDone = true;
+			task.status = '\u5DF2\u5B8C\u6210';
+			task.completeTime = now;
+			this.showToast(t('home.taskDone'));
+			void this.refreshRelevant();
+			return;
+		}
 		// Repeat task: instead of completing, advance 提醒日期 so it keeps recurring.
 		if (task.type === '\u91CD\u590D') {
 			const nextDate = calcNextRemindDate(task);
@@ -3227,6 +3611,16 @@ export class DashboardView extends ItemView {
 
 	/** Move an overdue task's due date to today */
 	private async postponeTaskToToday(task: TaskItem): Promise<void> {
+		if (task.kind === 'todo') {
+			if (!task.todoDate) return;
+			const today = todayStr();
+			await this.writeTodoField(task, { '\u4EFB\u52A1\u65F6\u95F4': today });
+			task.todoDate = today;
+			task.isOverdue = false;
+			this.showToast(t('home.postponedToday'));
+			void this.refreshRelevant();
+			return;
+		}
 		if (!task.dueDate) return;
 		const today = todayStr();
 		await this.writeTaskField(task, '\u622A\u6B62\u65E5\u671F', today);
@@ -3251,6 +3645,8 @@ export class DashboardView extends ItemView {
 		try {
 			projects = await this.taskStore.scanAllProjects();
 		} catch { /* keep empty */ }
+		// 项目顺序与「全部项目」侧栏保持一致（随拖拽排序实时同步）
+		projects = this.sortByProjectOrder(projects);
 
 		// Only 阶段项目 participate in the stage-progress card (非阶段项目 excluded from display & count);
 		// 已归档项目也不显示在项目情况卡片
@@ -3696,7 +4092,7 @@ export class DashboardView extends ItemView {
 	/* ---- Countdown（多实例：每张独立卡片） ---- */
 	/** 渲染「倒计时」多实例中的某一张独立卡片；idx 为 settings.countdown 下标，-1 表示占位卡 */
 	private renderCountdownCard(board: HTMLElement, idx: number): void {
-		const card = board.querySelector(`.ad-card.ad-b-countdown[data-cd-idx="${idx}"]`) as HTMLElement | null;
+		const card = board.querySelector<HTMLElement>(`.ad-card.ad-b-countdown[data-cd-idx="${idx}"]`);
 		if (!card) return;
 		card.empty();
 		card.setAttribute('data-mod', 'countdown');
@@ -3707,10 +4103,10 @@ export class DashboardView extends ItemView {
 			cd.createDiv({ cls: 'ad-cd__empty', text: t('modal.cdEmpty') });
 			return;
 		}
-		const cfg = list[idx]!;
+		const cfg = list[idx];
 		// 卡片标题固定为模块名「倒计时」（与注册表 homeModules 一致），事件名只出现在副标题「距离 {事件}」；
 		// 右上角用「粒度下拉」替代纯文字提示，点击即切换 按年/按月/按日
-		const modeSel = document.createElement('select');
+		const modeSel = createEl('select');
 		modeSel.className = 'ad-cd-mode-inline';
 		for (const m of countdownModes()) {
 			const opt = modeSel.createEl('option', { text: m.label });
@@ -3726,6 +4122,8 @@ export class DashboardView extends ItemView {
 			const item = cur[idx];
 			if (!item) return;
 			item.mode = modeSel.value as CountdownSettings['mode'];
+			// 首次切到按周：补默认星期（周一），与弹窗内切换保持一致
+			if (item.mode === 'week' && typeof item.weekday !== 'number') item.weekday = 1;
 			this.plugin.settings.countdown = cur;
 			void this.plugin.saveSettings();
 			this.renderCountdownCard(board, idx);
@@ -3764,10 +4162,11 @@ export class DashboardView extends ItemView {
 	}
 
 	private renderOneCountdown(cd: HTMLElement, cfg: CountdownSettings): void {
-		// 三种粒度：year=固定目标日（缺省，兼容旧数据）；month=每月周期日自动滚动；day=今日剩余时间
-		const mode = cfg.mode === 'month' || cfg.mode === 'day' ? cfg.mode : 'year';
+		// 四种粒度：year=固定目标日（缺省，兼容旧数据）；month=每月周期日自动滚动；day=今日剩余时间；week=每周周期日
+		const mode = cfg.mode === 'month' || cfg.mode === 'day' || cfg.mode === 'week' ? cfg.mode : 'year';
 		if (mode === 'month') { this.renderMonthCountdown(cd, cfg); return; }
 		if (mode === 'day') { this.renderDayCountdown(cd, cfg); return; }
+		if (mode === 'week') { this.renderWeekCountdown(cd, cfg); return; }
 
 		const now = new Date();
 		// 开启重复：取目标日的「月/日」滚动到今天或之后最近的一次（按年循环）；否则用固定目标日
@@ -3873,12 +4272,53 @@ export class DashboardView extends ItemView {
 		fill.style.width = pct + '%';
 	}
 
+	/** 按周：以 weekday（0=周日 … 6=周六）+ targetTime 为每周目标时刻，自动滚动到下一次
+	 *  （今天恰为目标星期且未过点 → 今天）；大数字 = 距下一次的天数，
+	 *  进度条 = 本轮 7 天（上一次 → 下一次）已过比例。按周永远倒计时，不出现到达态。 */
+	private renderWeekCountdown(cd: HTMLElement, cfg: CountdownSettings): void {
+		const weekday = typeof cfg.weekday === 'number' && cfg.weekday >= 0 && cfg.weekday <= 6 ? cfg.weekday : 1;
+		const [hh, mi] = this.parseCountdownTime(cfg.targetTime);
+		const now = new Date();
+		const y = now.getFullYear();
+		const m = now.getMonth();
+		const d = now.getDate();
+		let delta = (weekday - new Date(y, m, d).getDay() + 7) % 7;
+		let target = new Date(y, m, d + delta, hh, mi, 0, 0);
+		// 今天为目标星期但目标时刻已过 → 滚到下周同一天
+		if (target.getTime() <= now.getTime()) {
+			delta += 7;
+			target = new Date(y, m, d + delta, hh, mi, 0, 0);
+		}
+		const periodStart = new Date(y, m, d + delta - 7, hh, mi, 0, 0);
+		const msLeft = Math.max(0, target.getTime() - now.getTime());
+		const diffDays = Math.max(1, Math.ceil(msLeft / 86400000));
+		const total = Math.max(1, target.getTime() - periodStart.getTime());
+		const pct = Math.max(0, Math.min(100, ((now.getTime() - periodStart.getTime()) / total) * 100));
+
+		const item = cd.createDiv({ cls: 'ad-cd__item' });
+		this.renderCountdownSubtitle(item, cfg);
+
+		const big = item.createDiv({ cls: 'ad-cd__big' });
+		big.createSpan({ text: String(diffDays) });
+		big.createSpan({ cls: 'ad-unit', text: 'DAYS' });
+
+		const bottom = item.createDiv({ cls: 'ad-cd__bottom' });
+		const row = bottom.createDiv({ cls: 'ad-cd__row' });
+		row.createSpan({ text: t('home.daysLeft') }).createEl('strong', { text: String(diffDays) });
+		this.cdDot(row);
+		row.createSpan({ text: t('home.donePct') }).createEl('strong', { text: pct.toFixed(1) + '%' });
+
+		const barWrap = bottom.createDiv({ cls: 'ad-cd__bar' });
+		const fill = barWrap.createDiv({ cls: 'ad-fill' });
+		fill.style.width = pct + '%';
+	}
+
 	/** 解析按日模式的目标时刻 'HH:mm'（24h 制）；非法或缺省回退 23:59（等价「到今天结束」） */
 	private parseCountdownTime(s: string | undefined): [number, number] {
 		const m = /^(\d{1,2}):(\d{2})$/.exec((s ?? '').trim());
 		if (m) {
-			const hh = parseInt(m[1]!, 10);
-			const mi = parseInt(m[2]!, 10);
+			const hh = parseInt(m[1], 10);
+			const mi = parseInt(m[2], 10);
 			if (hh >= 0 && hh <= 23 && mi >= 0 && mi <= 59) return [hh, mi];
 		}
 		return [23, 59];
@@ -3916,14 +4356,16 @@ export class DashboardView extends ItemView {
 	private renderCountdownSubtitle(item: HTMLElement, cfg: CountdownSettings): void {
 		const sub = item.createDiv({ cls: 'ad-cd__sub' });
 		sub.appendText(t('home.countdownSubtitle', { event: cfg.eventName }));
-		// month/day 天然周期循环；year 仅在勾选重复时循环
-		const cyclic = cfg.mode === 'month' || cfg.mode === 'day' || !!cfg.repeat;
+		// month/day/week 天然周期循环；year 仅在勾选重复时循环
+		const cyclic = cfg.mode === 'month' || cfg.mode === 'day' || cfg.mode === 'week' || !!cfg.repeat;
 		if (!cyclic) return;
 		const cycleKey = cfg.mode === 'month'
 			? 'home.cdCycleMonthly'
 			: cfg.mode === 'day'
 				? 'home.cdCycleDaily'
-				: 'home.cdCycleYearly';
+				: cfg.mode === 'week'
+					? 'home.cdCycleWeekly'
+					: 'home.cdCycleYearly';
 		sub.createSpan({ cls: 'ad-cd__cycle', text: `\u27F3 ${t(cycleKey)}` });
 	}
 
@@ -3950,9 +4392,9 @@ export class DashboardView extends ItemView {
 	private parseCountdownDate(s: string): Date {
 		const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((s ?? '').trim());
 		if (m) {
-			const y = parseInt(m[1]!, 10);
-			const mo = parseInt(m[2]!, 10) - 1;
-			const d = parseInt(m[3]!, 10);
+			const y = parseInt(m[1], 10);
+			const mo = parseInt(m[2], 10) - 1;
+			const d = parseInt(m[3], 10);
 			const dt = new Date(y, mo, d);
 			if (!Number.isNaN(dt.getTime()) && dt.getFullYear() === y && dt.getDate() === d) return dt;
 		}
@@ -4175,7 +4617,7 @@ export class DashboardView extends ItemView {
 	/** 渲染「周视图」卡：7 列日柱 + 跨天横条 + 任务芯片；标题区 ‹ 今天 › 切换周次（视图级内存态） */
 	private async renderWeekCard(board: HTMLElement, allTasks?: TaskItem[]): Promise<void> {
 		const card = this.getOrCreateCard(board, 'ad-card ad-b-week');
-		const tasks = allTasks ?? await this.taskStore.scanAllTasks();
+		const tasks = this.filterHomeTasks(allTasks ?? await this.taskStore.scanAllTasks());
 
 		// 标题头：周范围 + 上一周 / 今天 / 下一周
 		const nav = card.createDiv({ cls: 'ad-week__nav' });
@@ -4249,8 +4691,10 @@ export class DashboardView extends ItemView {
 		}
 
 		// 7 列日柱 + 当日任务芯片
-		const effDate = (task: TaskItem): string | null => task.dueDate ?? task.startDate;
+		const effDate = (task: TaskItem): string | null =>
+			task.kind === 'todo' ? task.todoDate : (task.dueDate ?? task.startDate);
 		const recEffDate = (task: TaskItem): string | null => {
+			if (task.kind === 'todo') return null;
 			if (task.type !== '\u91CD\u590D' || !task.remindDate) return null;
 			return task.remindDate < todayStr() ? todayStr() : task.remindDate;
 		};

@@ -186,7 +186,7 @@ export function focusWindow(cells: DayCell[], weeks: number, date: Date, count: 
 	const key = fmtDate(date);
 	let wk = -1;
 	for (let i = 0; i < cells.length; i++) {
-		if (cells[i]!.key === key) { wk = cells[i]!.week; break; }
+		if (cells[i].key === key) { wk = cells[i].week; break; }
 	}
 	if (wk < 0) return { left: maxLeft, right: weeks };
 	const left = Math.max(0, Math.min(maxLeft, wk - count + 1));

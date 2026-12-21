@@ -398,7 +398,7 @@ export class FilesPanel {
 			// 展开状态是唯一状态源：切换后整树重渲染（树规模 = 项目数级别），保持滚动位置
 			if (this.expanded.has(f.path)) this.expanded.delete(f.path);
 			else this.expanded.add(f.path);
-			const tree = row.closest('.po-files__tree') as HTMLElement | null;
+			const tree = row.closest<HTMLElement>('.po-files__tree');
 			if (!tree) return;
 			const scrollTop = tree.scrollTop;
 			const rootPath = this.host.plugin.settings.projectsFolder;

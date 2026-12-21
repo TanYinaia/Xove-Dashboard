@@ -781,6 +781,26 @@ body.theme-dark .dashboard-plugin:not([data-theme="light"]) { --ad-icon-accent: 
 .ad-todo__tag[data-prio="重要不紧急"] { color: var(--ad-accent); background: rgba(123,167,255,0.14); border-color: rgba(123,167,255,0.32); }
 .ad-todo__tag[data-prio="紧急不重要"] { color: var(--ad-warn); background: rgba(232,163,124,0.14); border-color: rgba(232,163,124,0.35); }
 .ad-todo__tag[data-prio="不重要不紧急"] { color: var(--ad-text-mute); background: var(--ad-h1); border-color: var(--ad-line); }
+/* 紧急度胶囊可点击：hover 提亮 + 键盘焦点可见 */
+.ad-todo__tag { cursor: pointer; }
+.ad-todo__tag:hover { filter: brightness(1.12); }
+.ad-todo__tag:focus-visible { outline: 2px solid var(--ad-accent); outline-offset: 1px; }
+
+/* 父子任务：子任务缩进 + 连接符；父任务行显示直接子任务数量 */
+.ad-todo__item.is-child { position: relative; padding-left: 22px; }
+.ad-todo__item.is-child::before {
+  content: '↳'; position: absolute; left: 6px; top: 50%; transform: translateY(-50%);
+  font-size: 11px; color: var(--ad-text-dim); pointer-events: none;
+}
+.ad-todo__item[data-depth="2"] { padding-left: 38px; }
+.ad-todo__item[data-depth="2"]::before { left: 22px; }
+.ad-todo__item[data-depth="3"] { padding-left: 54px; }
+.ad-todo__item[data-depth="3"]::before { left: 38px; }
+.ad-todo__sub {
+  flex: 0 0 auto; font-family: var(--ad-font-mono); font-size: 10px;
+  color: var(--ad-text-dim); padding: 0 6px; border-radius: 999px;
+  border: 1px solid var(--ad-line); background: var(--ad-h1); white-space: nowrap;
+}
 
 /* ============================================================ progress rings */
 .ad-dp { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: space-evenly; gap: 0; padding: 0; }
@@ -1228,11 +1248,11 @@ body.theme-dark .dashboard-plugin:not([data-theme="light"]) { --ad-icon-accent: 
 .ad-cd-fields { display: flex; align-items: center; gap: 8px; }
 .ad-cd-fields .ad-modal-input { flex: 1; min-width: 0; }
 /* 目标值控件（按年日期 / 按月日下拉 / 按日时刻）：固定宽度不参与 name 输入框的弹性伸展 */
-.ad-cd-date, .ad-cd-day, .ad-cd-time { flex: 0 0 auto; width: auto; }
-.ad-cd-day { padding: 4px 8px; }
+.ad-cd-date, .ad-cd-day, .ad-cd-time, .ad-cd-weekday { flex: 0 0 auto; width: auto; }
+.ad-cd-day, .ad-cd-weekday { padding: 4px 8px; }
 /* 倒计时粒度下拉：固定宽度不参与 name 输入框的弹性伸展 */
 .ad-cd-mode { flex: 0 0 auto; width: auto; min-width: 0; padding: 4px 8px; }
-.ad-cd-date:disabled, .ad-cd-day:disabled, .ad-cd-time:disabled { opacity: 0.45; }
+.ad-cd-date:disabled, .ad-cd-day:disabled, .ad-cd-time:disabled, .ad-cd-weekday:disabled { opacity: 0.45; }
 /* 第二行：重复选项 */
 .ad-cd-repeat { display: flex; align-items: center; }
 .ad-cd-repeat__label {
@@ -1459,6 +1479,95 @@ body.theme-dark .dashboard-plugin:not([data-theme="light"]) { --ad-icon-accent: 
   gap: 8px;
 }
 
+/* TODO 卡片 3D 翻转：正面今日 TODO / 背面全部 TODO。
+   两片绝对定位在同一容器内，卡片高度由 grid 行高决定，翻转时不会撑动布局。 */
+.ad-b-todo { perspective: 1400px; }
+.ad-b-todo .ad-todo-flip {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  transform-style: preserve-3d;
+  transition: transform .55s cubic-bezier(.2, .75, .2, 1);
+  will-change: transform;
+}
+.ad-b-todo.is-flipped .ad-todo-flip { transform: rotateY(180deg); }
+.ad-b-todo .ad-todo-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.ad-b-todo .ad-todo-face--back { transform: rotateY(180deg); }
+
+/* 卡片标题栏右侧操作区：新增按钮 + 翻转入口 */
+.ad-card__head-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ad-card__link {
+  font-family: var(--ad-font);
+  font-size: 11px;
+  letter-spacing: .04em;
+  color: var(--ad-text-mute);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color .12s;
+}
+.ad-card__link:hover,
+.ad-card__link:focus-visible { color: var(--ad-accent); text-decoration: underline; outline: none; }
+.ad-card__add {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; padding: 0;
+  font-family: var(--ad-font); font-size: 15px; line-height: 1;
+  color: var(--ad-text-mute); background: transparent;
+  border: 1px solid var(--ad-line); border-radius: var(--ad-r1);
+  cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.ad-card__add:hover,
+.ad-card__add:focus-visible { color: var(--ad-accent); border-color: var(--ad-accent); background: var(--ad-h1); outline: none; }
+
+/* 背面全部 TODO 列表：紧急度色条 + 形状图标 / 名称 / 时间 / 优先级 */
+.ad-todo--all { gap: 1px; }
+.ad-todo-back__item {
+  --ad-back-prio: var(--ad-text-dim);
+  display: flex; align-items: center; gap: 7px;
+  padding: 6px; border-radius: var(--ad-r1);
+  cursor: pointer;
+  transition: background .12s;
+}
+.ad-todo-back__item[data-prio="重要且紧急"] { --ad-back-prio: var(--ad-danger); }
+.ad-todo-back__item[data-prio="重要不紧急"] { --ad-back-prio: var(--ad-accent); }
+.ad-todo-back__item[data-prio="紧急不重要"] { --ad-back-prio: var(--ad-warn); }
+.ad-todo-back__item[data-prio="不重要不紧急"] { --ad-back-prio: var(--ad-text-mute); }
+.ad-todo-back__item:hover { background: var(--ad-h1); }
+.ad-todo-back__item.is-done .ad-todo-back__name { color: var(--ad-text-dim); text-decoration: line-through; }
+/* 3px 紧急度色条：贴行左侧，高度跟随行高 */
+.ad-todo-back__bar {
+  flex: 0 0 3px; width: 3px; align-self: stretch; min-height: 14px;
+  border-radius: 999px; background: var(--ad-back-prio);
+}
+/* 形状标记：▲ 高 / ● 中 / ▽ 低 / — 未设 */
+.ad-todo-back__mark {
+  flex: 0 0 12px;
+  font-family: var(--ad-font); font-size: 10px; line-height: 1;
+  text-align: center; color: var(--ad-back-prio);
+}
+.ad-todo-back__name {
+  flex: 1; min-width: 0;
+  font-size: 12px; color: var(--ad-text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ad-todo-back__time { flex: 0 0 auto; font-family: var(--ad-font); font-size: 10px; color: var(--ad-text-dim); white-space: nowrap; }
+.ad-todo-back__empty {
+  flex: 1; display: flex; align-items: center; justify-content: center;
+  font-family: var(--ad-font); font-size: 12px; color: var(--ad-text-dim);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ad-b-todo .ad-todo-flip { transition: none; }
+}
+
 /* ============================================================ settings */
 .ad-settings-textarea { width: 100%; }
 
@@ -1471,6 +1580,9 @@ body.theme-dark .dashboard-plugin:not([data-theme="light"]) { --ad-icon-accent: 
 .ad-update-version { font-size: 12px; font-weight: 700; color: var(--ad-accent); margin-bottom: 6px; }
 .ad-update-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: var(--ad-text); }
 .ad-update-list li + li { margin-top: 3px; }
+/* 更新日志里的分组标题：比版本文案弱一档，避免和版本号混淆 */
+.ad-update-block .ad-welcome-h { font-size: 11px; color: var(--ad-text-dim); margin: 12px 0 4px; }
+.ad-update-block > .ad-welcome-h:nth-child(2) { margin-top: 4px; }
 .ad-update-modal .setting-item { border-top: none; }
 
 /* ============================================================ welcome modal */
@@ -1588,6 +1700,25 @@ input[type="date"].ad-modal-input { cursor: pointer; }
 /* Drag feedback — project sidebar */
 .po-sidebar__item--dragging { opacity: 0.4; }
 .po-sidebar__item--drag-over { box-shadow: inset 2px 0 0 var(--ad-accent); background: var(--ad-h1); }
+
+/* 侧栏拖拽插入指示线：指针悬停条目上/下半区时，线显示在该条目前/后；
+   po-side-drop-end 用于空列表的末尾落点 */
+.po-sidebar__item--drop-before,
+.po-sidebar__item--drop-after { position: relative; }
+.po-sidebar__item--drop-before::before,
+.po-sidebar__item--drop-after::after {
+  content: ""; position: absolute; left: 6px; right: 6px; height: 2px; z-index: 5;
+  background: var(--ad-accent); border-radius: 1px; pointer-events: none;
+  box-shadow: 0 0 5px color-mix(in srgb, var(--ad-accent) 55%, transparent);
+}
+.po-sidebar__item--drop-before::before { top: -1px; }
+.po-sidebar__item--drop-after::after { bottom: -1px; }
+.po-side-drop-end { position: relative; }
+.po-side-drop-end::after {
+  content: ""; position: absolute; left: 14px; right: 14px; bottom: 2px; height: 2px;
+  background: var(--ad-accent); border-radius: 1px; pointer-events: none;
+  box-shadow: 0 0 5px color-mix(in srgb, var(--ad-accent) 55%, transparent);
+}
 
 /* Drag feedback — gantt task rows */
 .po-gantt__label-row { cursor: grab; }
@@ -2968,3 +3099,132 @@ body.theme-dark .ad-popover.ad-addmenu-backdrop[data-theme="light"] {
 }
 .dashboard-po-view:has(input:checked):hover { color: var(--text-on-accent); }
 .dashboard-po-view:has(input:checked) input { accent-color: var(--text-on-accent); }
+
+/* =============================================================
+   窄屏 / 移动端适配（Obsidian Android 视口 ≈ 360px）
+   规则置于文件末尾：同特异性下覆盖上方桌面布局，不依赖 !important。
+   ============================================================= */
+/* 触屏设备没有 hover：横幅的换图按钮改为常显 */
+body.is-mobile .ad-banner__bar { opacity: 1; transform: none; }
+
+@media (max-width: 560px) {
+  /* ---- 容器：收窄留白，给底部 Obsidian 导航条留出空间 ---- */
+  .dashboard-plugin {
+    padding: 14px 14px calc(88px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* ---- 顶部：横幅 / PULSE ---- */
+  .ad-banner { aspect-ratio: auto; height: 72px; }
+  .ad-banner__bar { top: 8px; right: 8px; }
+  .ad-banner__ph {
+    justify-content: flex-start; padding: 0 96px 0 12px;
+    font-size: 10px; line-height: 1.4; text-align: left;
+  }
+  .ad-pulse {
+    margin-top: 8px; padding: 7px 10px;
+    gap: 4px 10px; font-size: 11px; line-height: 1.5;
+    flex-wrap: wrap; white-space: normal;
+  }
+
+  /* ---- 页头：左右两块改为上下堆叠，避免标题被日期块挤成两行 ---- */
+  .ad-header { flex-direction: column; align-items: stretch; gap: 8px; margin-top: 12px; }
+  .ad-title { font-size: 24px; }
+  .ad-subtitle { margin-top: 4px; font-size: 10px; }
+  .ad-header__right {
+    flex-direction: row; flex-wrap: wrap;
+    align-items: center; justify-content: flex-start;
+    gap: 4px 10px;
+  }
+  .ad-header__date { font-size: 13px; }
+  .ad-header__meta { gap: 6px; font-size: 11px; color: var(--ad-text-dim); }
+  .ad-header__btns { margin-left: auto; }
+  /* 触屏可点区域放大 */
+  .ad-header__theme { width: 36px; height: 32px; }
+  .ad-header__settings { height: 32px; }
+
+  /* ---- 导航 / 工具栏：按钮等宽均分，触控高度 ≥36px ---- */
+  .ad-toolbar { margin-top: 12px; gap: 6px; padding: 6px; }
+  .ad-toolbar__btn {
+    flex: 1 1 auto; justify-content: center;
+    min-height: 36px; padding: 8px 10px;
+  }
+  .ad-toolbar__sep { display: none; }
+
+  /* ---- 卡片：压缩内边距，头部允许换行 ---- */
+  .ad-card { padding: 12px; gap: 8px; }
+  .ad-card__head { flex-wrap: wrap; row-gap: 4px; }
+  .ad-card__stats { flex-wrap: wrap; row-gap: 2px; }
+
+  /* ---- TODO / 本周待办：触控行高与胶囊字号 ---- */
+  .ad-todo__item { gap: 8px; padding: 8px 4px; }
+  .ad-todo__check { flex: 0 0 16px; width: 16px; height: 16px; }
+  .ad-todo__tag { padding: 1px 7px; font-size: 10px; }
+  .ad-wo__list li { gap: 5px; padding: 4px 2px; }
+  .ad-wo__over { font-size: 10px; padding: 1px 6px; }
+
+  /* ---- 项目情况：项目名独占一行，阶段管道整行铺开（不再被 1.4fr/1fr 挤成竖条） ---- */
+  .ad-proj__row {
+    grid-template-columns: 16px minmax(0, 1fr) 12px;
+    row-gap: 4px; gap: 4px 8px; padding: 6px;
+    align-items: start;
+  }
+  .ad-proj__dot { grid-column: 1; grid-row: 1; margin-top: 6px; }
+  .ad-proj__name { grid-column: 2; grid-row: 1; white-space: normal; overflow: visible; text-overflow: clip; }
+  .ad-proj__chev { grid-column: 3; grid-row: 1; }
+  .ad-proj__track { grid-column: 1 / -1; grid-row: 2; padding: 2px 0; }
+  .ad-proj__stages { padding: 3px 0 2px; scrollbar-width: none; }
+  .ad-proj__stages::-webkit-scrollbar { display: none; }
+  /* 仅当前阶段标签是绝对定位，需要补回底部空间，否则被 overflow 裁掉 */
+  .ad-proj__stages--labels-current { padding-bottom: 20px; }
+
+  /* ---- 笔记统计：统计区与图例允许换行，避免文字被挤成竖排 ---- */
+  .ad-ns__right { flex-wrap: wrap; row-gap: 4px; }
+  .ad-ns__head { flex-wrap: wrap; row-gap: 2px; gap: 6px; }
+  .ad-ns__small { flex-wrap: wrap; row-gap: 2px; gap: 4px 8px; }
+  .ad-ns__foot { flex-wrap: wrap; gap: 4px 10px; }
+
+  /* ---- 全部项目页：侧栏由竖向栏改为顶部横向项目条，主区占满整宽 ---- */
+  .po-container { flex-direction: column; }
+  .po-sidebar {
+    width: 100%; flex: 0 0 auto;
+    display: flex; flex-direction: row; align-items: center;
+    padding: 6px 8px; gap: 6px;
+    border-right: 0; border-bottom: 1px solid var(--ad-line);
+    overflow-x: auto; overflow-y: hidden;
+    scrollbar-width: none;
+  }
+  .po-sidebar::-webkit-scrollbar { display: none; }
+  .po-side-fixed, .po-side-stack, .po-side-region,
+  .po-side-scroll, .po-side-archived-list, .po-archive-box { display: contents; }
+  .po-side-region--archived { display: none; }
+  .po-sidebar__list {
+    flex: 0 0 auto; flex-direction: row;
+    gap: 6px; padding: 0; overflow: visible;
+  }
+  .po-sidebar__item { flex: 0 0 auto; padding: 6px 10px; gap: 6px; }
+  .po-sidebar__name { max-width: 132px; }
+  /* 归档入口保留为横向小按钮；展开后同一条内切换为归档列表 */
+  .po-side-bottom { display: flex; flex: 0 0 auto; padding: 0; }
+  .po-side-bottom::before { display: none; }
+  .po-archive-btn { width: auto; height: 30px; margin: 0; padding: 0 9px; gap: 5px; }
+  .po-sidebar.is-archive-open .po-side-region--active { display: none; }
+  .po-sidebar.is-archive-open .po-side-region--archived { display: contents; }
+  .po-archive-label { display: none; }
+  .po-tabs { overflow-x: auto; padding: 4px 8px; }
+  .po-tab { flex: 0 0 auto; padding: 6px 9px; gap: 4px; }
+  /* 列表筛选 chip：允许换行，避免「已完成」等选项被裁掉 */
+  .po-toolbar { flex-wrap: wrap; gap: 4px 6px; padding: 6px 8px; }
+  .po-chip { padding: 4px 9px; }
+}
+
+/* ============================================================
+   任务文件隐藏（设置 → 任务与项目 → 隐藏任务文件）
+   两档都会隐藏文件树条目；插件给节点加 .ad-hide-task-file 标记后才生效。
+   这是界面级实现（Obsidian 无公开 API 隐藏文件树条目），仅影响显示，不影响 Vault 读取。
+   ============================================================ */
+.nav-file-title.ad-hide-task-file,
+.nav-folder-title.ad-hide-task-file,
+.nav-file.ad-hide-task-file,
+.nav-folder.ad-hide-task-file,
+.tree-item.nav-file.ad-hide-task-file,
+.tree-item.nav-folder.ad-hide-task-file { display: none; }

@@ -9,7 +9,7 @@ import { t } from '../i18n';
 
 /** 清理双链文件名中的非法字符（[ ] # ^ | /），避免破坏 [[wikilink]] 解析 */
 function sanitizeWikiName(name: string): string {
-	return name.replace(/[\[\]#^|/]/g, ' ').replace(/\s+/g, ' ').trim();
+	return name.replace(/[[\]#^|/]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** 从 [[name|alias]] / [[name#heading]] 中提取纯文件名 */

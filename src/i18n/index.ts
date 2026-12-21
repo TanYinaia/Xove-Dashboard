@@ -37,7 +37,7 @@ function walk(dict: Dict, path: string): string | string[] | undefined {
 	let v: string | string[] | Dict | undefined = dict;
 	for (const k of path.split('.')) {
 		if (v === undefined || typeof v === 'string' || Array.isArray(v)) return undefined;
-		v = (v as Dict)[k];
+		v = (v)[k];
 	}
 	return typeof v === 'string' || Array.isArray(v) ? v : undefined;
 }

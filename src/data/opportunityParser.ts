@@ -121,17 +121,17 @@ function coerceBool(v: unknown): boolean {
 
 function fromFmObject(raw: Record<string, unknown>, fallbackId: string, configuredLabels: string[] = []): BoardItem {
 	// 旧键别名（兼容历史「机会点」数据）
-	const title = typeof raw['标题'] === 'string' ? (raw['标题'] as string)
-		: (typeof raw['机会点名称'] === 'string' ? (raw['机会点名称'] as string) : '');
-	const oldComm = typeof raw['沟通结论'] === 'string' ? (raw['沟通结论'] as string) : '';
-	const oldRes = typeof raw['调研结论'] === 'string' ? (raw['调研结论'] as string) : '';
-	const oldMeet = typeof raw['上会结论'] === 'string' ? (raw['上会结论'] as string) : '';
-	let notes = typeof raw['备注'] === 'string' ? (raw['备注'] as string) : '';
+	const title = typeof raw['标题'] === 'string' ? (raw['标题'])
+		: (typeof raw['机会点名称'] === 'string' ? (raw['机会点名称']) : '');
+	const oldComm = typeof raw['沟通结论'] === 'string' ? (raw['沟通结论']) : '';
+	const oldRes = typeof raw['调研结论'] === 'string' ? (raw['调研结论']) : '';
+	const oldMeet = typeof raw['上会结论'] === 'string' ? (raw['上会结论']) : '';
+	let notes = typeof raw['备注'] === 'string' ? (raw['备注']) : '';
 	if (!notes && (oldComm || oldRes || oldMeet)) {
 		notes = [oldComm, oldRes, oldMeet].filter(Boolean).join('\n');
 	}
-	let link = typeof raw['链接'] === 'string' ? (raw['链接'] as string) : '';
-	if (!link && typeof raw['详情'] === 'string') link = raw['详情'] as string;
+	let link = typeof raw['链接'] === 'string' ? (raw['链接']) : '';
+	if (!link && typeof raw['详情'] === 'string') link = raw['详情'];
 	let starred = coerceBool(raw['星标']);
 	if (!starred && coerceBool(raw['转路标'])) starred = true;
 
@@ -145,7 +145,7 @@ function fromFmObject(raw: Record<string, unknown>, fallbackId: string, configur
 		}
 	}
 
-	const rawStatus = typeof raw['状态'] === 'string' ? (raw['状态'] as string) : '';
+	const rawStatus = typeof raw['状态'] === 'string' ? (raw['状态']) : '';
 	// 旧「机会点」条目用旧字段判断（机会点名称/沟通结论/调研结论/上会结论/转路标）；
 	// 只有旧条目才做状态迁移，且目标状态未出现在当前配置阶段时。新条目（标题/状态 架构）
 	// 原样保留——否则用户把阶段改名成旧状态名（如「未沟通」）会被误迁移成「收集箱」。
@@ -155,7 +155,7 @@ function fromFmObject(raw: Record<string, unknown>, fallbackId: string, configur
 		: (configuredLabels[0] ?? '收集箱');
 	const tags = Array.isArray(raw['标签']) ? (raw['标签'] as unknown[]).map(String) : [];
 	return {
-		id: typeof raw['id'] === 'string' ? (raw['id'] as string) : fallbackId,
+		id: typeof raw['id'] === 'string' ? (raw['id']) : fallbackId,
 		title: title || '',
 		status,
 		tags,
@@ -163,9 +163,9 @@ function fromFmObject(raw: Record<string, unknown>, fallbackId: string, configur
 		stageNotes,
 		link,
 		starred,
-		order: typeof raw['排序'] === 'number' ? (raw['排序'] as number) : -1,
-		createDate: typeof raw['创建时间'] === 'string' ? (raw['创建时间'] as string) : '',
-		updateDate: typeof raw['更新时间'] === 'string' ? (raw['更新时间'] as string) : '',
+		order: typeof raw['排序'] === 'number' ? (raw['排序']) : -1,
+		createDate: typeof raw['创建时间'] === 'string' ? (raw['创建时间']) : '',
+		updateDate: typeof raw['更新时间'] === 'string' ? (raw['更新时间']) : '',
 	};
 }
 
@@ -321,7 +321,7 @@ export async function updateOpportunity(app: App, path: string, id: string, patc
 	const items = await parseOpportunitiesFile(app, path, title, configuredLabels);
 	const idx = items.findIndex((i) => i.id === id);
 	if (idx < 0) return;
-	items[idx] = { ...items[idx], ...patch, id, updateDate: todayStr() } as BoardItem;
+	items[idx] = { ...items[idx], ...patch, id, updateDate: todayStr() };
 	await writeOpportunitiesFile(app, path, items, title);
 }
 

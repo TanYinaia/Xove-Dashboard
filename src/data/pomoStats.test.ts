@@ -52,7 +52,7 @@ test('parsePomoFile 兼容 {version,records} / 裸数组 / 坏数据', () => {
 	assert.equal(ok2.length, 1);
 	assert.equal(parsePomoFile('[]').length, 0);
 	assert.equal(parsePomoFile('not json').length, 0);
-	assert.equal(parsePomoFile(null as unknown as string).length, 0);
+	assert.equal(parsePomoFile(null).length, 0);
 	assert.equal(parsePomoFile('{"records":"nope"}').length, 0);
 	const bad = parsePomoFile(JSON.stringify([
 		rec,
@@ -61,7 +61,7 @@ test('parsePomoFile 兼容 {version,records} / 裸数组 / 坏数据', () => {
 		{ ts: 1700000000000, ms: 1500000 }, // 缺 round → 补 1
 	]));
 	assert.equal(bad.length, 2);
-	assert.equal(bad[1]!.round, 1);
+	assert.equal(bad[1].round, 1);
 });
 
 test('serialize/parse 往返一致且按时间排序', () => {
@@ -99,13 +99,13 @@ test('summarize/pomoTrendDays 概览与趋势数据', async () => {
 	assert.deepEqual([s.todayCount, s.todayMs, s.totalCount, s.totalMs], [2, 3000000, 3, 6000000]);
 	const trend = pomoTrendDays(records, now(), 7);
 	assert.equal(trend.length, 7);
-	assert.equal(trend[6]!.key, '2026-10-01');
-	assert.equal(trend[6]!.count, 2);
-	assert.equal(trend[6]!.avgMs, 1500000);
-	assert.equal(trend[5]!.key, '2026-09-30');
-	assert.equal(trend[5]!.totalMs, 3000000);
-	assert.equal(trend[4]!.count, 0);
-	assert.equal(trend[4]!.avgMs, 0);
+	assert.equal(trend[6].key, '2026-10-01');
+	assert.equal(trend[6].count, 2);
+	assert.equal(trend[6].avgMs, 1500000);
+	assert.equal(trend[5].key, '2026-09-30');
+	assert.equal(trend[5].totalMs, 3000000);
+	assert.equal(trend[4].count, 0);
+	assert.equal(trend[4].avgMs, 0);
 });
 
 test('pomoHourTotals / pomoSegmentTotals 按开始小时聚合', () => {
@@ -124,12 +124,12 @@ test('pomoWeekdayBars 横条落在开始日的正确分钟区间（周一=0）',
 	// 2026-09-28 是周一；10:00 开始、25 分钟会话
 	const ts = new Date(2026, 8, 28, 10, 25).getTime();
 	const rows = pomoWeekdayBars([{ ts, ms: 1500000, round: 1 }]);
-	assert.equal(rows[0]!.length, 1);
-	assert.deepEqual(rows[0]![0], { m0: 600, m1: 625, ms: 1500000 });
+	assert.equal(rows[0].length, 1);
+	assert.deepEqual(rows[0][0], { m0: 600, m1: 625, ms: 1500000 });
 	// 周日会话落在下标 6
 	const sun = new Date(2026, 8, 27, 22, 50).getTime();
 	const rows2 = pomoWeekdayBars([{ ts: sun, ms: 600000, round: 1 }]);
-	assert.equal(rows2[6]!.length, 1);
+	assert.equal(rows2[6].length, 1);
 });
 
 test('pomoDayTotals 只统计指定年份', () => {

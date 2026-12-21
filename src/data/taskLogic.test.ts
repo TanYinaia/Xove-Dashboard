@@ -4,13 +4,14 @@ import type { TaskItem } from './taskParser.ts';
 import {
 	fmtDate, todayStr, nowFmt, fmtMD,
 	calcNextRemindDate, getTodayUniverse, getTodayTasks,
-	isDoneToday, isSkipToday, overdueDays, urgencyMeta,
+	isDoneToday, isSkipToday, overdueDays, urgencyMeta, orderTasksWithParent,
+	shouldAutoStartTask,
 } from './taskLogic.ts';
 
 function makeTask(partial: Partial<TaskItem> = {}): TaskItem {
 	return {
-		id: 'p/t.md', content: 't', status: '待办', priority: null,
-		startDate: null, dueDate: null, tags: [], type: '普通',
+		id: 'p/t.md', content: 't', kind: 'project', status: '待办', priority: null,
+		startDate: null, dueDate: null, todoDate: null, todoDone: false, tags: [], type: '普通',
 		repeatRule: null, reminder: [], notes: '', completeTime: null,
 		dailyNodes: {}, projectId: 'p', color: '#fff', sourceFile: 'p/t.md',
 		isOverdue: false, remindDate: null, parent: '', deps: [], archived: false,
@@ -38,6 +39,33 @@ test('fmtMD formats YYYY-MM-DD to M/D', () => {
 	assert.equal(fmtMD('2026-08-08'), '8/8');
 	assert.equal(fmtMD(null), '');
 	assert.equal(fmtMD('not-a-date'), 'not-a-date');
+});
+
+/* ---- shouldAutoStartTask ---- */
+
+test('待办任务到达开始日期后自动开始', () => {
+	const t = makeTask({ startDate: '2026-08-08' });
+	assert.equal(shouldAutoStartTask(t, '2026-08-08'), true);
+	assert.equal(shouldAutoStartTask(t, '2026-08-09'), true);
+	assert.equal(shouldAutoStartTask(t, '2026-08-07'), false);
+});
+
+test('非待办任务不自动开始', () => {
+	assert.equal(shouldAutoStartTask(makeTask({ status: '进行中', startDate: '2026-08-01' }), '2026-08-08'), false);
+	assert.equal(shouldAutoStartTask(makeTask({ status: '已完成', startDate: '2026-08-01' }), '2026-08-08'), false);
+});
+
+test('今日已完成 / 不做的时间节点不受自动开始影响', () => {
+	const done = makeTask({ startDate: '2026-08-01', dailyNodes: { '2026-08-08': { s: 'done', n: '' } } });
+	const skip = makeTask({ startDate: '2026-08-01', dailyNodes: { '2026-08-08': { s: 'skip', n: '' } } });
+	const doneToday = makeTask({ startDate: '2026-08-01', completeTime: '2026-08-08 09:30' });
+	assert.equal(shouldAutoStartTask(done, '2026-08-08'), false);
+	assert.equal(shouldAutoStartTask(skip, '2026-08-08'), false);
+	assert.equal(shouldAutoStartTask(doneToday, '2026-08-08'), false);
+});
+
+test('无任务日期不自动开始', () => {
+	assert.equal(shouldAutoStartTask(makeTask(), '2026-08-08'), false);
 });
 
 /* ---- calcNextRemindDate ---- */
@@ -209,4 +237,76 @@ test('urgencyMeta maps every priority', () => {
 	assert.deepEqual(urgencyMeta('重要不紧急'), { label: '一般', key: 'low' });
 	assert.deepEqual(urgencyMeta('不重要不紧急'), { label: '不急', key: 'none' });
 	assert.equal(urgencyMeta(null), null);
+});
+
+/* ---- orderTasksWithParent ---- */
+
+test('orderTasksWithParent places children right below their parent', () => {
+	const a = makeTask({ content: 'A', id: 'p/A.md' });
+	const b = makeTask({ content: 'B', id: 'p/B.md' });
+	const child = makeTask({ content: 'A-1', id: 'p/A-1.md', parent: 'A' });
+	const out = orderTasksWithParent([a, b, child]);
+	assert.deepEqual(out.map((o) => [o.task.content, o.depth, o.parentName]), [
+		['A', 0, ''],
+		['A-1', 1, 'A'],
+		['B', 0, ''],
+	]);
+	assert.equal(out[0]?.childCount, 1);
+});
+
+test('orderTasksWithParent nests grandchildren and keeps sibling order', () => {
+	const a = makeTask({ content: 'A', id: 'p/A.md' });
+	const c1 = makeTask({ content: 'A-1', id: 'p/A-1.md', parent: 'A' });
+	const c2 = makeTask({ content: 'A-2', id: 'p/A-2.md', parent: 'A' });
+	const g = makeTask({ content: 'A-1-x', id: 'p/A-1-x.md', parent: 'A-1' });
+	const out = orderTasksWithParent([a, c1, c2, g]);
+	assert.deepEqual(out.map((o) => [o.task.content, o.depth]), [
+		['A', 0], ['A-1', 1], ['A-1-x', 2], ['A-2', 1],
+	]);
+});
+
+test('orderTasksWithParent treats missing parents as top level', () => {
+	const orphan = makeTask({ content: 'C', id: 'p/C.md', parent: 'missing' });
+	const other = makeTask({ content: 'D', id: 'p/D.md' });
+	const out = orderTasksWithParent([orphan, other]);
+	assert.deepEqual(out.map((o) => [o.task.content, o.depth]), [['C', 0], ['D', 0]]);
+});
+
+test('orderTasksWithParent is cycle-safe and emits every task once', () => {
+	const a = makeTask({ content: 'A', id: 'p/A.md', parent: 'B' });
+	const b = makeTask({ content: 'B', id: 'p/B.md', parent: 'A' });
+	const out = orderTasksWithParent([a, b]);
+	assert.equal(out.length, 2);
+	assert.deepEqual(new Set(out.map((o) => o.task.content)), new Set(['A', 'B']));
+});
+
+test('orderTasksWithParent prefers a same-project parent when names collide', () => {
+	const p1 = makeTask({ content: 'X', id: 'p1/X.md', projectId: 'p1' });
+	const p2 = makeTask({ content: 'X', id: 'p2/X.md', projectId: 'p2' });
+	const child = makeTask({ content: 'X-child', id: 'p2/X-child.md', parent: 'X', projectId: 'p2' });
+	const out = orderTasksWithParent([p1, p2, child]);
+	const childEntry = out.find((o) => o.task === child);
+	assert.equal(childEntry?.depth, 1);
+	// 归属 p2 的 X（而不是先出现的 p1/X）
+	const p2Entry = out.find((o) => o.task === p2);
+	assert.equal(p2Entry?.childCount, 1);
+});
+
+/* ---- 独立 TODO ---- */
+
+test('TODO 用任务时间判断今日，逾期仍可见，且不会自动开始', () => {
+	const todo = makeTask({ kind: 'todo', todoDate: '2026-01-02' });
+	assert.equal(getTodayTasks([todo], '2026-01-01').length, 0);
+	assert.equal(getTodayTasks([todo], '2026-01-02').length, 1);
+	assert.equal(getTodayTasks([todo], '2026-01-03').length, 1);
+	assert.equal(shouldAutoStartTask(todo, '2026-01-03'), false);
+});
+
+test('已完成 TODO 默认隐藏，keepDone 时保留', () => {
+	const done = makeTask({
+		kind: 'todo', status: '已完成', todoDone: true,
+		todoDate: '2026-01-02', completeTime: '2026-01-02 10:00',
+	});
+	assert.equal(getTodayTasks([done], '2026-01-02').length, 0);
+	assert.equal(getTodayTasks([done], '2026-01-02', true).length, 1);
 });

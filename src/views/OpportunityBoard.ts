@@ -188,7 +188,7 @@ export class OpportunityBoard {
 		}
 		const newBtn = tabs.createEl('button', { cls: 'po-add-btn op-new-btn', text: t('modal.opNew', { title: this.boardTitle() }) });
 		newBtn.addEventListener('click', (e) => { e.stopPropagation(); void this.createItem(); });
-		this.renderPanel(cur, panels[cur]!, items);
+		this.renderPanel(cur, panels[cur], items);
 		tabs.addEventListener('click', (e) => {
 			const btn = (e.target as HTMLElement).closest('.po-tab') as HTMLElement;
 			if (!btn) return;
@@ -351,7 +351,7 @@ export class OpportunityBoard {
 		let n = 0;
 		for (let k = 0; k < colItems.length + 1; k++) {
 			if (k === insertIdx) { reordered.push({ ...dragged, status: targetStatus, order: n }); n++; }
-			if (k < colItems.length) { reordered.push({ ...colItems[k], order: n } as BoardItem); n++; }
+			if (k < colItems.length) { reordered.push({ ...colItems[k], order: n }); n++; }
 		}
 		const map = new Map(reordered.map((i) => [i.id, i]));
 		const next = items.map((i) => map.get(i.id) ?? i);

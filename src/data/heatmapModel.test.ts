@@ -116,9 +116,9 @@ test('buildSkyline：格数恒为 weeks*7，周一起始，计数与等级正确
 	assert.equal(max, 7);
 
 	// 首格 = 3 周前的周一 → 2026-09-21
-	assert.equal(cells[0]!.key, '2026-09-21');
-	assert.equal(cells[0]!.week, 0);
-	assert.equal(cells[0]!.day, 0);
+	assert.equal(cells[0].key, '2026-09-21');
+	assert.equal(cells[0].week, 0);
+	assert.equal(cells[0].day, 0);
 
 	// 2026-10-05（周一，1 篇）= 第 2 周的 day 0
 	const mon = cells.find((c) => c.key === '2026-10-05')!;

@@ -21,9 +21,17 @@ export class UpdateLogModal extends Modal {
 		for (const entry of this.entries) {
 			const block = contentEl.createDiv({ cls: 'ad-update-block' });
 			block.createDiv({ cls: 'ad-update-version', text: `v${entry.version}` });
-			const list = block.createEl('ul', { cls: 'ad-update-list' });
-			for (const line of entry.text.split('\n')) {
-				if (!line.trim()) continue;
+			// 以「## 」开头的行作为分组标题（沿用欢迎弹窗的分组样式），其余行是列表条目
+			let list: HTMLElement | null = null;
+			for (const raw of entry.text.split('\n')) {
+				const line = raw.trim();
+				if (!line) continue;
+				if (line.startsWith('## ')) {
+					block.createDiv({ cls: 'ad-welcome-h', text: line.slice(3).trim() });
+					list = null;
+					continue;
+				}
+				if (!list) list = block.createEl('ul', { cls: 'ad-update-list' });
 				list.createEl('li', { text: line });
 			}
 		}

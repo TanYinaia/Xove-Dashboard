@@ -186,7 +186,7 @@ export function pomoHourTotals(records: PomoRecord[]): number[] {
 	const hours = new Array<number>(24).fill(0);
 	for (const r of records) {
 		const h = new Date(r.ts - r.ms).getHours();
-		hours[h]! += r.ms;
+		hours[h] += r.ms;
 	}
 	return hours;
 }
@@ -211,7 +211,7 @@ export function pomoWeekdayBars(records: PomoRecord[]): PomoBar[][] {
 		const dow = (d.getDay() + 6) % 7;
 		const m0 = d.getHours() * 60 + d.getMinutes();
 		const m1 = Math.min(1440, m0 + Math.ceil(r.ms / 60000));
-		if (m1 > m0) rows[dow]!.push({ m0, m1, ms: r.ms });
+		if (m1 > m0) rows[dow].push({ m0, m1, ms: r.ms });
 	}
 	return rows;
 }

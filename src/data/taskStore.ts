@@ -1,6 +1,6 @@
 import { TFile, TFolder } from 'obsidian';
 import type { App } from 'obsidian';
-import { parseTaskFile, parseProjectMeta } from './taskParser';
+import { parseTaskFile, parseProjectMeta, asTodoTask } from './taskParser';
 import type { ProjectInfo, TaskItem } from './taskParser';
 import { reportParseIssue, clearParseIssues, getParseIssues } from './parserDiagnostics';
 import type { ParseIssue } from './parserDiagnostics';
@@ -8,7 +8,33 @@ import type { ParseIssue } from './parserDiagnostics';
 /** Settings the store needs to scan projects/tasks. */
 export interface TaskStoreSettings {
 	projectsFolder: string;
+	todoTaskFolder: string;
 	npdpStages: string[];
+}
+
+/**
+ * 解析真实的 TODO 文件夹路径。
+ * `todoTaskFolder` 只写名称（如 `TODO`）或留空时，跟随项目根目录 → `<projectsFolder>/TODO`；
+ * 含 `/` 的值视为显式路径（便于老数据/手动配置指向任意位置）。
+ */
+export function resolveTodoTaskFolder(projectsFolder: string, todoTaskFolder: string): string {
+	const raw = (todoTaskFolder || '').trim().replace(/^\/+|\/+$/g, '');
+	const root = (projectsFolder || '').trim().replace(/^\/+|\/+$/g, '');
+	if (!raw) return root ? `${root}/TODO` : 'TODO';
+	if (raw.includes('/') || !root) return raw;
+	return `${root}/${raw}`;
+}
+
+/** TODO 文件夹的所有候选路径：新默认位置 + 旧版放在仓库根目录的同名文件夹（兼容旧数据）。 */
+export function todoTaskFolderCandidates(projectsFolder: string, todoTaskFolder: string): string[] {
+	const out = new Set<string>();
+	const resolved = resolveTodoTaskFolder(projectsFolder, todoTaskFolder);
+	if (resolved) out.add(resolved);
+	const raw = (todoTaskFolder || '').trim().replace(/^\/+|\/+$/g, '');
+	// 仅纯名称 / 空值配置才兼容旧版根目录同名文件夹；显式路径不再额外扫描
+	if (!raw) out.add('TODO');
+	else if (!raw.includes('/')) out.add(raw);
+	return Array.from(out);
 }
 
 /** Vault-based scan logic (previously inlined in DashboardView).
@@ -42,8 +68,11 @@ export class TaskStore {
 	 *  under the configured projects folder; if that folder is missing the scanner
 	 *  falls back to the whole vault root, so any markdown change is then relevant. */
 	isTaskRelevantPath(path: string): boolean {
-		const pf = this.getSettings().projectsFolder;
+		const { projectsFolder: pf, todoTaskFolder } = this.getSettings();
 		if (!path.endsWith('.md')) return false;
+		const inTodo = todoTaskFolderCandidates(pf, todoTaskFolder)
+			.some((tf) => path === tf || path.startsWith(tf + '/'));
+		if (inTodo) return true;
 		const root = this.app.vault.getAbstractFileByPath(pf);
 		if (!(root instanceof TFolder)) return true;
 		return path === pf || path.startsWith(pf + '/');
@@ -98,8 +127,31 @@ export class TaskStore {
 		}
 
 		if (root) await this.scanProjectsInFolder(root, projects, allTasks);
+		await this.scanTodoTasks(allTasks);
 		this.scanCache = { at: now, projects, tasks: allTasks };
 		return this.scanCache;
+	}
+
+	/** 扫描独立 TODO 文件夹：任务不归属任何项目（projectId 为空），仅主页卡片展示。 */
+	private async scanTodoTasks(acc: TaskItem[]): Promise<void> {
+		const { projectsFolder, todoTaskFolder } = this.getSettings();
+		const projectRoot = (projectsFolder || '').replace(/\/+$/, '');
+		const existing = new Set(acc.map((t) => t.id));
+		// 新位置（项目根目录/TODO）+ 旧版根目录 TODO 一并扫描，避免升级后旧任务消失
+		for (const folderPath of todoTaskFolderCandidates(projectsFolder, todoTaskFolder)) {
+			// 与项目根目录相同则不重复扫描（避免把项目文件夹当 TODO）
+			if (!folderPath || folderPath === projectRoot) continue;
+			const folder = this.app.vault.getAbstractFileByPath(folderPath);
+			if (!(folder instanceof TFolder)) continue;
+			const todoTasks = await this.scanTasksInFolder(folder, '', '#8b8b8b');
+			for (const task of todoTasks) {
+				if (existing.has(task.id)) continue;
+				existing.add(task.id);
+				// 兼容老文件：状态/开始/截止日期 → 归一为单一任务时间（仅在内存中清洗）
+				asTodoTask(task);
+				acc.push(task);
+			}
+		}
 	}
 
 	/** Scan a folder and its children for project-{name}.md;
@@ -168,7 +220,7 @@ export class TaskStore {
 		const results = await Promise.all(files.map(async (file) => {
 			try {
 				const content = await this.app.vault.cachedRead(file);
-				return parseTaskFile(file.path, content, projectId || folder.name, projectColor);
+				return parseTaskFile(file.path, content, projectId ?? folder.name, projectColor);
 			} catch (e) {
 				reportParseIssue({ path: file.path, kind: 'read', message: e instanceof Error ? e.message : String(e) });
 				return null;

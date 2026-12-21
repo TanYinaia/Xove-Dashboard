@@ -32,13 +32,17 @@ export interface CountdownSettings {
 	 *  - year：固定目标日，大数字为剩余天数，进度条覆盖「目标日前一年」；
 	 *  - month：只取目标日的「日」（1–31）作为每月周期日，自动滚动到下一次（大月不足收敛到月末）；
 	 *  - day：以 targetTime（HH:mm）为每日目标时刻，未到点倒计时到今天、过点自动滚到明天，
-	 *    大数字为剩余小时，进度条以上一时刻 → 下一时刻的 24h 为周期。 */
-	mode?: 'year' | 'month' | 'day';
+	 *    大数字为剩余小时，进度条以上一时刻 → 下一时刻的 24h 为周期；
+	 *  - week：以 weekday（0–6，周日=0）+ targetTime 为每周目标时刻，自动滚动到下一次，
+	 *    大数字为剩余天数，进度条以上一次 → 下一次的 7 天为周期。 */
+	mode?: 'year' | 'month' | 'day' | 'week';
+	/** 按周模式的目标星期（0=周日 … 6=周六，与 Date.getDay() 一致；缺省 1=周一） */
+	weekday?: number;
 	/** 按日模式的每日目标时刻 'HH:mm'（24h 制，缺省 '23:59'，等价旧版「倒计时到今天结束」） */
 	targetTime?: string;
 	/** 是否重复（缺省 false）。
 	 *  - year：到达目标日后自动滚动到「下一年的同一天」，按年循环（如月日为 02-29，平年收敛到 02-28）；
-	 *  - month / day 本身即周期循环，此标记对它们无额外作用（UI 上勾选框锁定为开启）。 */
+	 *  - month / day / week 本身即周期循环，此标记对它们无额外作用（UI 上勾选框锁定为开启）。 */
 	repeat?: boolean;
 }
 
@@ -56,6 +60,16 @@ export type { BoardStage } from './data/opportunityParser';
 /** 「全部项目」页右侧视图的全部 key（顺序即 tab 顺序）；与 ProjectBoard 的 tabDefs 同源 */
 export const PO_VIEW_KEYS = ['gantt', 'list', 'calendar', 'kanban', 'deps', 'files', 'stats'] as const;
 
+/**
+ * 任务文件隐藏档位：
+ *  - off：不隐藏、不过滤；
+ *  - tree：仅从文件树隐藏（搜索 / 双链仍能找到，也能正常打开）；
+ *  - all：文件树隐藏 + 搜索 / 双链 / 关系图 / 快速切换均排除。
+ *  作用范围仅是插件管理的任务文件（项目任务 + TODO），项目文件夹中的其他笔记不受影响；
+ *  文件本身始终保留，插件读写不受影响。
+ */
+export type TaskFileHideMode = 'off' | 'tree' | 'all';
+
 export interface DashboardSettings {
 	banner: BannerSettings;
 	quickCapture: QuickCaptureSettings;
@@ -66,6 +80,16 @@ export interface DashboardSettings {
 	/** 任务详情弹窗显示模式：detail（详细，默认，显示全部字段）/ compact（简洁，隐藏所属项目、任务类型、父任务） */
 	taskDetailMode: 'detail' | 'compact';
 	projectsFolder: string;
+	/** 独立 TODO 任务文件夹（不属于任何项目）。
+	 *  只写名称（如 `TODO`）或留空时跟随项目根目录 → `<projectsFolder>/TODO`；
+	 *  含 `/` 的值视为显式路径。 */
+	todoTaskFolder: string;
+	/** 是否启用项目功能：关闭后隐藏全部项目/新建项目等入口与项目情况卡片 */
+	projectsEnabled: boolean;
+	/** 任务文件隐藏档位（默认不隐藏）；详见 TaskFileHideMode */
+	taskFileHideMode: TaskFileHideMode;
+	/** 插件写入 Obsidian「排除的文件」的路径记录，用于关闭/切换档位时精确清理 */
+	taskFileHideFilters: string[];
 	currentPoView: string;
 	/** 「全部项目」页启用的右侧视图版块；缺省/为空表示全部启用。
 	 *  关闭的版块不创建 tab、不渲染面板（懒渲染机制保证零额外性能开销），至少保留一个。 */
@@ -102,6 +126,8 @@ export interface DashboardSettings {
 	heatmapFocus: boolean;
 	/** 笔记统计取景口径：rolling = 滚动近 12 个月（自适应），year = 完整自然年（1–12 月） */
 	heatmapRange: 'rolling' | 'year';
+	/** 笔记统计是否排除插件任务笔记（项目文件夹内任务 md + TODO 文件夹） */
+	heatmapExcludeTaskNotes: boolean;
 	/** 首页「锚点」卡片：收藏的 md 文件路径列表，数组顺序 = 显示/拖拽顺序 */
 	anchors: string[];
 	/** 界面语言：zh（中英结合，默认）/ en（纯英文） */
@@ -148,6 +174,10 @@ export const DEFAULT_SETTINGS: DashboardSettings = {
 	todoShowCompleted: false,
 	taskDetailMode: 'detail',
 	projectsFolder: 'Projects',
+	todoTaskFolder: 'TODO',
+	projectsEnabled: true,
+	taskFileHideMode: 'off',
+	taskFileHideFilters: [],
 	currentPoView: 'gantt',
 	poProjectOrder: [],
 	poTaskOrder: [],
@@ -177,6 +207,7 @@ export const DEFAULT_SETTINGS: DashboardSettings = {
 	heatmapView: '3d',
 	heatmapFocus: false,
 	heatmapRange: 'rolling',
+	heatmapExcludeTaskNotes: false,
 	anchors: [],
 	language: 'zh',
 	homeModules: [
@@ -407,6 +438,21 @@ export class DashboardSettingTab extends PluginSettingTab {
 		/* ============ 任务与项目 ============ */
 		new Setting(containerEl).setName(t('settings.secTasksProjects')).setHeading();
 
+		// 项目功能总开关：关闭后隐藏全部项目 / 新建项目等入口与项目情况卡片
+		new Setting(containerEl)
+			.setName(t('settings.projectsEnable'))
+			.setDesc(t('settings.projectsEnableDesc'))
+			.addToggle((tg) => tg
+				.setValue(this.plugin.settings.projectsEnabled !== false)
+				.onChange(async (v) => {
+					this.plugin.settings.projectsEnabled = v;
+					await this.plugin.saveSettings();
+					this.plugin.refreshNav();
+					this.plugin.refreshHome();
+					this.display();
+				}),
+			);
+
 		// 任务详情
 		new Setting(containerEl)
 			.setName(t('settings.taskDetailMode'))
@@ -426,8 +472,24 @@ export class DashboardSettingTab extends PluginSettingTab {
 			new Setting(containerEl).setName(t('settings.projectFolder')).setDesc(t('settings.projectFolderDesc')),
 			this.app,
 			this.plugin.settings.projectsFolder,
-			async (v) => { this.plugin.settings.projectsFolder = v; await this.plugin.saveSettings(); },
+			async (v) => { this.plugin.settings.projectsFolder = v; await this.plugin.saveSettings(); this.plugin.applyTaskFileHide(); },
 		);
+
+		// 任务文件隐藏（两档：仅隐藏文件树 / 文件树 + 搜索双链）
+		new Setting(containerEl)
+			.setName(t('settings.taskFileHideName'))
+			.setDesc(t('settings.taskFileHideDesc'))
+			.addDropdown((dropdown) => {
+				dropdown.addOption('off', t('settings.taskFileHideOff'));
+				dropdown.addOption('tree', t('settings.taskFileHideTree'));
+				dropdown.addOption('all', t('settings.taskFileHideAll'));
+				dropdown.setValue(this.plugin.settings.taskFileHideMode || 'off');
+				dropdown.onChange(async (v) => {
+					this.plugin.settings.taskFileHideMode = v as TaskFileHideMode;
+					await this.plugin.saveSettings();
+					this.plugin.applyTaskFileHide();
+				});
+			});
 
 		new Setting(containerEl)
 			.setName(t('settings.ganttGranularity'))
@@ -464,8 +526,9 @@ export class DashboardSettingTab extends PluginSettingTab {
 			const chip = poViewChips.createEl('label', { cls: 'dashboard-po-view' });
 			const cb = chip.createEl('input', { type: 'checkbox' });
 			cb.checked = getEnabledViews().has(key);
-			chip.createSpan({ text: t(poViewLabelKeys[key]!) });
-			cb.addEventListener('change', async () => {
+			chip.createSpan({ text: t(poViewLabelKeys[key]) });
+			cb.addEventListener('change', () => {
+				void (async () => {
 				const cur = getEnabledViews();
 				if (cb.checked) cur.add(key);
 				else {
@@ -480,6 +543,7 @@ export class DashboardSettingTab extends PluginSettingTab {
 				// 按 canonical 顺序落盘，全选时也显式存全量（语义清晰、无歧义）
 				this.plugin.settings.poEnabledViews = allViews.filter((k) => cur.has(k));
 				await this.plugin.saveSettings();
+				})();
 			});
 		}
 
@@ -579,17 +643,17 @@ export class DashboardSettingTab extends PluginSettingTab {
 				.addText((tc) => tc
 					.setPlaceholder(t('settings.stageNamePlaceholder', { n: idx + 1 }))
 					.setValue(st?.label ?? '')
-					.onChange(async (v) => { this.plugin.settings.boardStages[idx]!.label = v; await this.plugin.saveSettings(); this.plugin.refreshNav(); }),
+					.onChange(async (v) => { this.plugin.settings.boardStages[idx].label = v; await this.plugin.saveSettings(); this.plugin.refreshNav(); }),
 				)
 				.addText((tc) => tc
 					.setPlaceholder('#888780')
 					.setValue(st?.color ?? '')
-					.onChange(async (v) => { this.plugin.settings.boardStages[idx]!.color = v.trim() || '#888780'; await this.plugin.saveSettings(); this.plugin.refreshNav(); }),
+					.onChange(async (v) => { this.plugin.settings.boardStages[idx].color = v.trim() || '#888780'; await this.plugin.saveSettings(); this.plugin.refreshNav(); }),
 				)
 				.addToggle((tg) => tg
 					.setTooltip(t('settings.stageHasInputTooltip'))
 					.setValue(st?.hasInput ?? false)
-					.onChange(async (v) => { this.plugin.settings.boardStages[idx]!.hasInput = v; await this.plugin.saveSettings(); }),
+					.onChange(async (v) => { this.plugin.settings.boardStages[idx].hasInput = v; await this.plugin.saveSettings(); }),
 				);
 		}
 

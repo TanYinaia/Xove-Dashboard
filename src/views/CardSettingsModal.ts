@@ -104,6 +104,10 @@ export class CardSettingsModal extends Modal {
 						dd.setValue(s.heatmapRange === 'year' ? 'year' : 'rolling');
 						dd.onChange((v) => { s.heatmapRange = v === 'year' ? 'year' : 'rolling'; this.commit(); });
 					});
+				new Setting(root).setName(t('cardSettings.hmExcludeTaskNotes')).setDesc(t('cardSettings.hmExcludeTaskNotesDesc'))
+					.addToggle((tg) => tg.setValue(!!s.heatmapExcludeTaskNotes).onChange((v) => {
+						s.heatmapExcludeTaskNotes = v; this.commit();
+					}));
 				break;
 			}
 			default: {

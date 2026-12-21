@@ -1,6 +1,6 @@
 import { App, Modal, Notice, TFile } from 'obsidian';
 import { TaskItem, TaskStatus, TaskPriority, STATUS_LIST, PRIORITY_LIST, NodeState, DailyNode, serializeDailyNodesBlock, ProjectInfo } from '../data/taskParser';
-import { yamlScalar } from '../data/frontmatterWriter';
+import { writeFrontmatter as fmWriteFrontmatter, yamlScalar } from '../data/frontmatterWriter';
 import { UI_TEXT, MODAL_TEXT } from '../constants';
 import { t } from '../i18n';
 
@@ -32,63 +32,76 @@ export class TaskEditModal extends Modal {
 	onOpen(): void {
 		const { contentEl } = this;
 		const task = this.opts.task;
+		const isTodo = task.kind === 'todo';
 		contentEl.addClass('ad-task-modal');
 		this.containerEl.closest('.modal-container')?.addClass('dashboard-modal');
-		contentEl.createEl('h3', { cls: 'ad-modal-title', text: UI_TEXT.taskDetail });
+		contentEl.createEl('h3', { cls: 'ad-modal-title', text: isTodo ? t('modal.todoDetailTitle') : UI_TEXT.taskDetail });
+		if (isTodo) contentEl.createDiv({ cls: 'ad-modal-hint', text: t('modal.todoHint') });
 
 		// ---- Title (editable name) ----
 		this.field(MODAL_TEXT.taskName, (wrap) => {
 			wrap.createEl('input', { cls: 'ad-modal-input ad-edit-title', attr: { type: 'text', value: task.content } });
 		});
 
-		// ---- 归属（可编辑，与新建任务弹窗一致）：项目 / 类型 一行，父任务一行 ----
-		const row0 = contentEl.createDiv({ cls: 'ad-modal-row' });
-		const projCol = row0.createDiv({ cls: 'ad-modal-col' });
-		this.label(projCol, MODAL_TEXT.project);
-		const projSel = projCol.createEl('select', { cls: 'ad-modal-input' });
-		for (const p of this.opts.projects) {
-			projSel.createEl('option', { text: p.name, attr: { value: p.name } });
-		}
-		if (task.projectId) projSel.value = task.projectId;
-
-		const typeCol = row0.createDiv({ cls: 'ad-modal-col' });
-		this.label(typeCol, MODAL_TEXT.type);
-		const typeSel = typeCol.createEl('select', { cls: 'ad-modal-input' });
-		typeSel.createEl('option', { text: MODAL_TEXT.typeNormal, attr: { value: '普通' } });
-		typeSel.createEl('option', { text: MODAL_TEXT.typeRecurring, attr: { value: '重复' } });
-		typeSel.value = task.type === '重复' ? '重复' : '普通';
-
-		const parentLabel = this.label(contentEl, MODAL_TEXT.parent);
-		const parentSel = contentEl.createEl('select', { cls: 'ad-modal-input' });
-		parentSel.createEl('option', { text: MODAL_TEXT.noParent, attr: { value: '' } });
-		const populateParents = (projectName: string): void => {
-			// 父任务只能是同一项目下的其他任务（排除自身）
-			const filtered = (this.opts.allTasks || []).filter((t) => t.projectId === projectName && t.id !== task.id);
-			while (parentSel.options.length > 1) parentSel.remove(1);
-			for (const t of filtered) {
-				parentSel.createEl('option', { text: t.content, attr: { value: t.content } });
+		// ---- 归属 / 状态：只有项目任务才有；TODO 不存在项目、类型、父任务、状态 ----
+		let projSel: HTMLSelectElement | undefined;
+		let typeSel: HTMLSelectElement | undefined;
+		let parentSel: HTMLSelectElement | undefined;
+		let statusSel: HTMLSelectElement | undefined;
+		if (!isTodo) {
+			const row0 = contentEl.createDiv({ cls: 'ad-modal-row' });
+			const projCol = row0.createDiv({ cls: 'ad-modal-col' });
+			this.label(projCol, MODAL_TEXT.project);
+			const projSelect = projCol.createEl('select', { cls: 'ad-modal-input' });
+			for (const p of this.opts.projects) {
+				projSelect.createEl('option', { text: p.name, attr: { value: p.name } });
 			}
-		};
-		populateParents(projSel.value);
-		if (task.parent) parentSel.value = task.parent;
-		projSel.addEventListener('change', () => { populateParents(projSel.value); });
+			if (task.projectId) projSelect.value = task.projectId;
 
-		// （前置任务字段已移除：与「父任务」功能重复，避免两种层级关系混淆；
-		//   已有的 前置任务 数据保留不动，依赖图视图仍照常读取。）
+			const typeCol = row0.createDiv({ cls: 'ad-modal-col' });
+			this.label(typeCol, MODAL_TEXT.type);
+			const typeSelect = typeCol.createEl('select', { cls: 'ad-modal-input' });
+			typeSelect.createEl('option', { text: MODAL_TEXT.typeNormal, attr: { value: '普通' } });
+			typeSelect.createEl('option', { text: MODAL_TEXT.typeRecurring, attr: { value: '重复' } });
+			typeSelect.value = task.type === '重复' ? '重复' : '普通';
 
-		// ---- 简洁模式：隐藏所属项目 / 任务类型 / 父任务（仍保留编辑能力，仅不展示） ----
-		if (this.opts.taskDetailMode === 'compact') {
-			row0.hide();
-			parentLabel.hide();
-			parentSel.hide();
-		}
+			const parentLabel = this.label(contentEl, MODAL_TEXT.parent);
+			const parentSelect = contentEl.createEl('select', { cls: 'ad-modal-input' });
+			parentSelect.createEl('option', { text: MODAL_TEXT.noParent, attr: { value: '' } });
+			const populateParents = (projectName: string): void => {
+				// 父任务只能是同一项目下的其他任务（排除自身；TODO 不属于任何项目，不参与父任务）
+				const filtered = (this.opts.allTasks || []).filter((t) => t.kind !== 'todo' && t.projectId === projectName && t.id !== task.id);
+				while (parentSelect.options.length > 1) parentSelect.remove(1);
+				for (const t of filtered) {
+					parentSelect.createEl('option', { text: t.content, attr: { value: t.content } });
+				}
+			};
+			populateParents(projSelect.value);
+			if (task.parent) parentSelect.value = task.parent;
+			projSelect.addEventListener('change', () => { populateParents(projSelect.value); });
 
-		// ---- Status ----
-		contentEl.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editStatus });
-		const statusSel = contentEl.createEl('select', { cls: 'ad-modal-input' });
-		for (const s of STATUS_LIST) {
-			const opt = statusSel.createEl('option', { text: UI_TEXT.statusLabel(s), attr: { value: s } });
-			if (s === task.status) opt.selected = true;
+			// （前置任务字段已移除：与「父任务」功能重复，避免两种层级关系混淆；
+			//   已有的 前置任务 数据保留不动，依赖图视图仍照常读取。）
+
+			// ---- 简洁模式：隐藏所属项目 / 任务类型 / 父任务（仍保留编辑能力，仅不展示） ----
+			if (this.opts.taskDetailMode === 'compact') {
+				row0.hide();
+				parentLabel.hide();
+				parentSelect.hide();
+			}
+
+			// ---- Status ----
+			contentEl.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editStatus });
+			const statusSelect = contentEl.createEl('select', { cls: 'ad-modal-input' });
+			for (const s of STATUS_LIST) {
+				const opt = statusSelect.createEl('option', { text: UI_TEXT.statusLabel(s), attr: { value: s } });
+				if (s === task.status) opt.selected = true;
+			}
+
+			projSel = projSelect;
+			typeSel = typeSelect;
+			parentSel = parentSelect;
+			statusSel = statusSelect;
 		}
 
 		// ---- Priority ----
@@ -102,24 +115,36 @@ export class TaskEditModal extends Modal {
 		}
 
 		// ---- Dates ----
-		const row = contentEl.createDiv({ cls: 'ad-modal-row' });
-		const startCol = row.createDiv({ cls: 'ad-modal-col' });
-		startCol.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editStart });
-		const startInput = startCol.createEl('input', { cls: 'ad-modal-input', attr: { type: 'date' } });
-		if (task.startDate) startInput.value = task.startDate;
+		let startInput: HTMLInputElement | undefined;
+		let endInput: HTMLInputElement | undefined;
+		let todoDateInput: HTMLInputElement | undefined;
+		if (isTodo) {
+			// TODO 只有一条「任务时间」，没有开始/截止日期
+			const todoRow = contentEl.createDiv({ cls: 'ad-modal-row' });
+			const todoCol = todoRow.createDiv({ cls: 'ad-modal-col' });
+			todoCol.createEl('label', { cls: 'ad-modal-label', text: t('modal.todoTime') });
+			todoDateInput = todoCol.createEl('input', { cls: 'ad-modal-input ad-todo-time', attr: { type: 'date' } });
+			if (task.todoDate) todoDateInput.value = task.todoDate;
+		} else {
+			const row = contentEl.createDiv({ cls: 'ad-modal-row' });
+			const startCol = row.createDiv({ cls: 'ad-modal-col' });
+			startCol.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editStart });
+			startInput = startCol.createEl('input', { cls: 'ad-modal-input', attr: { type: 'date' } });
+			if (task.startDate) startInput.value = task.startDate;
 
-		const endCol = row.createDiv({ cls: 'ad-modal-col' });
-		endCol.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editDue });
-		const endInput = endCol.createEl('input', { cls: 'ad-modal-input', attr: { type: 'date' } });
-		if (task.dueDate) endInput.value = task.dueDate;
+			const endCol = row.createDiv({ cls: 'ad-modal-col' });
+			endCol.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editDue });
+			endInput = endCol.createEl('input', { cls: 'ad-modal-input', attr: { type: 'date' } });
+			if (task.dueDate) endInput.value = task.dueDate;
+		}
 
 		// ---- Notes ----
 		contentEl.createEl('label', { cls: 'ad-modal-label', text: MODAL_TEXT.editNotes });
 		const notesArea = contentEl.createEl('textarea', { cls: 'ad-modal-input', attr: { rows: '3' } });
 		if (task.notes) notesArea.value = task.notes;
 
-		// ---- Daily node axis (multi-day tasks only) ----
-		const isMultiDay = !!(task.startDate && task.dueDate && task.startDate !== task.dueDate);
+		// ---- Daily node axis (project multi-day tasks only; TODO has a single task time) ----
+		const isMultiDay = !isTodo && !!(task.startDate && task.dueDate && task.startDate !== task.dueDate);
 		if (isMultiDay) this.renderNodeAxis(contentEl, task);
 
 		// ---- Buttons ----
@@ -129,6 +154,11 @@ export class TaskEditModal extends Modal {
 		btns.createEl('button', { cls: 'ad-modal-btn ad-modal-btn--primary', text: UI_TEXT.save })
 			.addEventListener('click', () => {
 				const titleEl = contentEl.querySelector('.ad-edit-title') as HTMLInputElement;
+				const title = titleEl?.value?.trim() || task.content;
+				if (isTodo) {
+					void this.saveTodoTask(title, prioSel.value, todoDateInput?.value ?? '', notesArea.value);
+					return;
+				}
 				const nodeNoteEl = contentEl.querySelector('.ad-node-note') as HTMLTextAreaElement;
 				// 仅当当前查看的是今日时才把备注区内容作为今日备注写入；查看其它日期时不改动今日备注
 				const today = todayStr();
@@ -136,8 +166,61 @@ export class TaskEditModal extends Modal {
 					? (nodeNoteEl?.value ?? '')
 					: (task.dailyNodes[today]?.n ?? '');
 				// 前置任务字段已从详情移除：原样回写既有依赖数据，不改动（依赖图视图继续可用）
-				void this.saveTask(titleEl?.value?.trim() || task.content, statusSel.value, prioSel.value, startInput.value, endInput.value, notesArea.value, projSel.value, parentSel.value, typeSel.value, nodeNoteVal, task.deps ?? []);
+				void this.saveTask(title, statusSel?.value ?? task.status, prioSel.value, startInput?.value ?? '', endInput?.value ?? '', notesArea.value, projSel?.value ?? '', parentSel?.value ?? '', typeSel?.value ?? task.type, nodeNoteVal, task.deps ?? []);
 			});
+	}
+
+	/** 保存独立 TODO：只写 TODO 体系字段，并清理历史遗留的项目任务字段。 */
+	private async saveTodoTask(title: string, priority: string, todoDate: string, notes: string): Promise<void> {
+		const task = this.opts.task;
+		const file = this.app.vault.getAbstractFileByPath(task.sourceFile);
+		if (!(file instanceof TFile)) return;
+
+		// ---- Rename file if title changed ----
+		const newTitle = title.trim();
+		if (newTitle && newTitle !== task.content) {
+			const dir = file.path.includes('/') ? file.path.slice(0, file.path.lastIndexOf('/')) : '';
+			const newPath = dir ? `${dir}/${newTitle}.md` : `${newTitle}.md`;
+			if (!this.app.vault.getAbstractFileByPath(newPath)) {
+				await this.app.fileManager.renameFile(file, newPath);
+				task.content = newTitle;
+				task.id = newPath;
+				task.sourceFile = newPath;
+			}
+		}
+
+		await fmWriteFrontmatter(this.app, file, {
+			'TODO': 'true',
+			'\u4EFB\u52A1\u65F6\u95F4': todoDate || null,
+			'\u4F18\u5148\u7EA7': priority || null,
+			'\u5907\u6CE8': notes,
+			// 历史遗留的项目任务字段：TODO 模式下顺手清理
+			'\u72B6\u6001': null,
+			'\u5F00\u59CB\u65E5\u671F': null,
+			'\u622A\u6B62\u65E5\u671F': null,
+			'\u9879\u76EE': null,
+			'\u7236\u4EFB\u52A1': null,
+			'\u524D\u7F6E\u4EFB\u52A1': null,
+			'\u7C7B\u578B': null,
+			'\u91CD\u590D\u89C4\u5219': null,
+			'\u63D0\u9192\u65E5\u671F': null,
+		});
+
+		task.kind = 'todo';
+		task.priority = (priority as TaskPriority) || null;
+		task.todoDate = todoDate || null;
+		task.notes = notes;
+		task.startDate = null;
+		task.dueDate = null;
+		task.type = '普通';
+		task.repeatRule = null;
+		task.remindDate = null;
+		task.parent = '';
+		task.deps = [];
+		task.isOverdue = !!task.todoDate && task.todoDate < todayStr() && !task.todoDone;
+
+		this.opts.onSave();
+		this.close();
 	}
 
 	private async saveTask(title: string, status: string, priority: string, startDate: string, endDate: string, notes: string, project: string, parent: string, type: string, nodeNote: string, deps: string[] = []): Promise<void> {
@@ -158,10 +241,10 @@ export class TaskEditModal extends Modal {
 			}
 		}
 
-		// ---- Move to another project folder if changed ----
+		// ---- Move to another project folder if changed（独立 TODO 不参与项目迁移） ----
 		const rootPath = this.opts.projectsFolder || 'Projects';
 		const curFileName = file.path.split('/').pop() || '';
-		if (project && project !== task.projectId) {
+		if (task.kind !== 'todo' && project && project !== task.projectId) {
 			const newPath = `${rootPath}/${project}/${curFileName}`;
 			if (!this.app.vault.getAbstractFileByPath(newPath)) {
 				await this.app.fileManager.renameFile(file, newPath);

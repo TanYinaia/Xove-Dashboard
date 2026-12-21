@@ -8,12 +8,12 @@ import { reportParseIssue } from './parserDiagnostics';
    parsing lives in taskParseCore.ts (no Obsidian runtime dep). */
 
 export type {
-	TaskItem, DailyNode, NodeState, TaskStatus, TaskPriority, TaskType,
+	TaskItem, DailyNode, NodeState, TaskStatus, TaskPriority, TaskType, TaskKind,
 	RepeatRule, ProjectInfo, ProjectType,
 } from './taskParseCore';
 export {
 	PROJECT_TYPE_LIST, STATUS_LIST, PRIORITY_LIST, TYPE_LIST, priorityWeight,
-	parseDailyNodesFromBody, serializeDailyNodesBlock,
+	parseDailyNodesFromBody, serializeDailyNodesBlock, asTodoTask,
 } from './taskParseCore';
 
 /* ---- YAML frontmatter parser ----

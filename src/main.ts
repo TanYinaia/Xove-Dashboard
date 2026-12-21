@@ -1,4 +1,4 @@
-import { Plugin, TFile } from 'obsidian';
+import { Plugin, TFile, TFolder, Notice } from 'obsidian';
 import { DEFAULT_SETTINGS, DEFAULT_HOME_MODULES, HOME_LAYOUT_VERSION, DashboardSettings, DashboardSettingTab, CountdownSettings } from './settings';
 import { DashboardView, VIEW_TYPE } from './views/DashboardView';
 import type { BoardStage } from './data/opportunityParser';
@@ -8,6 +8,7 @@ import { CHANGELOG, CHANGELOG_ORDER } from './changelog';
 import { UpdateLogModal } from './views/UpdateLogModal';
 import { WelcomeModal } from './views/WelcomeModal';
 import { todayStr } from './data/taskLogic';
+import { todoTaskFolderCandidates } from './data/taskStore';
 import {
 	appendPomoRecord, nextRoundFor, readPomoRecords, writePomoRecords,
 	type PomoFileAdapter, type PomoRecord,
@@ -49,6 +50,9 @@ export default class Dashboard extends Plugin {
 	};
 
 	private pomoStatusEl: HTMLElement | null = null;
+	/** 状态栏当前是否已显示 / 已写入的文案：避免未开始时每 500ms 重复 hide + setText */
+	private pomoStatusShown = false;
+	private pomoStatusText = '';
 	/** 番茄钟提示音实例：在用户点击开始（有手势）时预热，规避浏览器的自动播放限制 */
 	private pomoAudio: HTMLAudioElement | null = null;
 	/** 专注记录内存缓存（会话内共享，避免每轮番茄都重读 pomodoro.json） */
@@ -56,6 +60,24 @@ export default class Dashboard extends Plugin {
 	private pomoRecordsLoading: Promise<PomoRecord[]> | null = null;
 	/** 记录写入串行化：上一笔尚未落盘时，下一笔排队等待，避免交错覆盖 */
 	private pomoWriteChain: Promise<void> = Promise.resolve();
+
+	/* ---- 任务文件隐藏 ----
+	 * 只作用于插件管理的任务文件（项目文件夹内带任务 frontmatter 的 md + TODO 文件夹），
+	 * 项目文件夹里的其他笔记照常显示。两档都会从文件树隐藏任务文件（给节点打标记类）；
+	 * 「完全隐藏」档额外写入 Obsidian 内置的「排除的文件」（userIgnoreFilters），
+	 * 让搜索 / 双链 / 关系图 / 快速切换也找不到。Obsidian 无公开 API 可隐藏文件树条目，
+	 * 这层是界面级实现，界面结构大改时可能失效，已做错误隔离，不影响插件数据读取。 */
+	/** 当前隐藏的任务文件路径（tree / all 两档都用于文件树标记与建议过滤） */
+	private hiddenTaskPaths = new Set<string>();
+	/** TODO 文件夹真实路径（新位置 + 兼容旧位置）；其下全部是任务文件，可整夹隐藏 */
+	private hiddenTodoRoots: string[] = [];
+	private taskFileObserver: MutationObserver | null = null;
+	private taskFileObservedRoot: HTMLElement | null = null;
+	private taskFileApplyTimer: number | null = null;
+	/** 「排除的文件」接口不可用的提示只弹一次 */
+	private taskFileApiWarned = false;
+	/** 已包装的建议源（快速切换 / 编辑器双链建议）；卸载时还原，避免污染 Obsidian 全局原型 */
+	private suggestionPatches: Array<{ target: Record<string, unknown>; hadOwn: boolean; orig: unknown }> = [];
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
@@ -76,6 +98,7 @@ export default class Dashboard extends Plugin {
 
 		this.addSettingTab(this.settingTab = new DashboardSettingTab(this.app, this));
 		this.setupAnchors();
+		this.setupTaskFileHiding();
 		this.watchExternalSettings();
 
 		// 番茄钟状态栏：右下角显示 🍅/☕ + 剩余时间（未开始时不显示）
@@ -93,14 +116,26 @@ export default class Dashboard extends Plugin {
 		if (!this.pomoStatusEl) return;
 		const s = this.pomoState;
 		if (!s.started) {
-			this.pomoStatusEl.hide();
-			this.pomoStatusEl.setText('');
+			// 未开始时常驻 interval 仍会跑，但没必要每 500ms 重复写 DOM
+			if (this.pomoStatusShown) {
+				this.pomoStatusEl.hide();
+				this.pomoStatusEl.setText('');
+				this.pomoStatusShown = false;
+				this.pomoStatusText = '';
+			}
 			return;
 		}
 		const left = s.running ? s.endTime - Date.now() : s.remaining;
 		const icon = s.mode === 'work' ? '🍅' : '☕';
-		this.pomoStatusEl.show();
-		this.pomoStatusEl.setText(`${icon} ${this.pomoFmt(left)}`);
+		const text = `${icon} ${this.pomoFmt(left)}`;
+		if (!this.pomoStatusShown) {
+			this.pomoStatusEl.show();
+			this.pomoStatusShown = true;
+		}
+		if (text !== this.pomoStatusText) {
+			this.pomoStatusEl.setText(text);
+			this.pomoStatusText = text;
+		}
 	}
 
 	private pomoFmt(ms: number): string {
@@ -147,7 +182,7 @@ export default class Dashboard extends Plugin {
 	}
 
 	private pomoFs(): VaultFs {
-		return this.app.vault.adapter as unknown as VaultFs;
+		return this.app.vault.adapter;
 	}
 
 	/**
@@ -157,7 +192,7 @@ export default class Dashboard extends Plugin {
 	async getPomoRecords(): Promise<PomoRecord[]> {
 		if (this.pomoRecords) return this.pomoRecords;
 		if (!this.pomoRecordsLoading) {
-			this.pomoRecordsLoading = readPomoRecords(this.pomoFs() as PomoFileAdapter, this.pluginDir())
+			this.pomoRecordsLoading = readPomoRecords(this.pomoFs(), this.pluginDir())
 				.then((r) => {
 					this.pomoRecords = r;
 					return r;
@@ -186,7 +221,7 @@ export default class Dashboard extends Plugin {
 			const next = appendPomoRecord(records, record, new Date(ts));
 			this.pomoRecords = next;
 			// 串行写：并发完成（极端场景）时排队落盘，避免后写覆盖先写
-			const fs = this.pomoFs() as PomoFileAdapter;
+			const fs = this.pomoFs();
 			const dir = this.pluginDir();
 			this.pomoWriteChain = this.pomoWriteChain
 				.then(() => writePomoRecords(fs, dir, next))
@@ -199,7 +234,20 @@ export default class Dashboard extends Plugin {
 		}
 	}
 
-	onunload(): void {}
+	onunload(): void {
+		// 插件停用：清理界面标记与「排除的文件」中由本插件写入的条目
+		this.taskFileObserver?.disconnect();
+		this.taskFileObserver = null;
+		this.taskFileObservedRoot = null;
+		if (this.taskFileApplyTimer !== null) {
+			window.clearTimeout(this.taskFileApplyTimer);
+			this.taskFileApplyTimer = null;
+		}
+		this.clearTaskFileDomMarks();
+		this.restoreSuggestionPatches();
+		const tracked = Array.isArray(this.settings.taskFileHideFilters) ? this.settings.taskFileHideFilters : [];
+		this.writeTaskFileSearchFilters([], tracked);
+	}
 
 	/**
 	 * 更新日志弹窗：首次安装（无 lastSeenVersion）不弹；
@@ -417,7 +465,7 @@ export default class Dashboard extends Plugin {
 		} else {
 			let arr = cd as CountdownSettings[];
 			if (arr.length > 5) { arr = arr.slice(0, 5); changed = true; }
-			const valid = arr.filter((c) => c && typeof c === 'object' && typeof (c as CountdownSettings).eventName === 'string');
+			const valid = arr.filter((c) => c && typeof c === 'object' && typeof (c).eventName === 'string');
 			if (valid.length !== arr.length || arr.length === 0) {
 				this.settings.countdown = valid.length ? valid : [{ eventName: '2027', targetDate: '2027-01-01' }];
 				changed = true;
@@ -433,6 +481,13 @@ export default class Dashboard extends Plugin {
 		// 3) 看板默认名随语言（未自定义时）
 		if (!this.settings.boardTitle || this.settings.boardTitle === '灵感收集') {
 			this.settings.boardTitle = getLang() === 'en' ? 'Inspirations' : '灵感收集';
+			changed = true;
+		}
+
+		// 4) 任务文件隐藏档位：仅接受 off / tree / all，旧值或脏数据回退为不隐藏
+		const hideMode = this.settings.taskFileHideMode as string;
+		if (hideMode !== 'off' && hideMode !== 'tree' && hideMode !== 'all') {
+			this.settings.taskFileHideMode = 'off';
 			changed = true;
 		}
 
@@ -456,7 +511,7 @@ export default class Dashboard extends Plugin {
 	/** data.json 文件的绝对路径（仅桌面端可得；移动端/无法定位时返回 null） */
 	private dataJsonAbsPath(): string | null {
 		try {
-			const req = (globalThis as unknown as { require?: NodeRequire }).require;
+			const req = (window as unknown as { require?: NodeRequire }).require;
 			if (!req) return null;
 			const path = req('path') as typeof import('path');
 			const adapter = this.app.vault.adapter as { getBasePath?: () => string };
@@ -470,7 +525,7 @@ export default class Dashboard extends Plugin {
 
 	private settingsFsMtime(): number {
 		try {
-			const req = (globalThis as unknown as { require?: NodeRequire }).require;
+			const req = (window as unknown as { require?: NodeRequire }).require;
 			if (!req) return 0;
 			const fs = req('fs') as typeof import('fs');
 			const p = this.dataJsonAbsPath();
@@ -502,6 +557,8 @@ export default class Dashboard extends Plugin {
 		this.externalWatchStarted = true;
 		this.updateDataMtime();
 		const check = (): void => {
+			// 窗口不可见时的轮询没有意义：数据不会显示，聚焦时还有一次 check 兜底
+			if (document.hidden) return;
 			const mtime = this.settingsFsMtime();
 			if (!mtime || mtime === this.dataMtime) return;
 			// 跳过自身保存（saveSettings 已更新 ownSaveAt）
@@ -582,7 +639,7 @@ export default class Dashboard extends Plugin {
 	/** 语言切换后重建所有已打开的仪表盘视图（全部文案重渲染，无需重载） */
 	refreshLanguage(): void {
 		void (async () => {
-			await this.app.workspace.detachLeavesOfType(VIEW_TYPE);
+			this.app.workspace.detachLeavesOfType(VIEW_TYPE);
 			await this.activateView();
 		})();
 	}
@@ -670,6 +727,284 @@ export default class Dashboard extends Plugin {
 			const view = leaf.view;
 			if (view instanceof DashboardView) view.refreshAnchors();
 		}
+	}
+
+	/* ============================================================
+	   任务文件隐藏
+	   ------------------------------------------------------------
+	   「仅隐藏文件树」只给任务文件节点打标记类；「完全隐藏」额外写入 Obsidian
+	   内置的「排除的文件」（app.json → userIgnoreFilters）：搜索、双链建议、
+	   关系图、快速切换都找不到。作用范围仅限项目任务与 TODO 任务文件，
+	   项目文件夹里的其他笔记照常显示。
+	   文件树隐藏是界面级实现（Obsidian 没有公开 API 可以从文件树中移除任意
+	   节点；界面结构大改时可能失效，已做错误隔离，不影响插件通过 Vault API
+	   正常读取任务）。
+	   ============================================================ */
+
+	private setupTaskFileHiding(): void {
+		// 隐藏建议源（快速切换 / 双链）：Obsidian 对「排除的文件」只做降权、仍会列出，
+		// 因此需要在建议结果层面过滤；两处都是内部结构，失败不影响其余功能。
+		this.installSuggestionHiding();
+		// 布局就绪后再应用（文件树此时才存在）
+		this.app.workspace.onLayoutReady(() => {
+			this.installSuggestionHiding();
+			this.applyTaskFileHide();
+			this.bindTaskFileObserver();
+		});
+		const resync = (): void => this.scheduleTaskFileHide(true);
+		this.registerEvent(this.app.vault.on('create', resync));
+		this.registerEvent(this.app.vault.on('rename', resync));
+		this.registerEvent(this.app.vault.on('delete', resync));
+		// 初次打开时任务文件的 frontmatter 缓存可能尚未就绪，索引完成后补一次
+		this.registerEvent(this.app.metadataCache.on('resolved', resync));
+		// 文件树被整体重建（侧栏开关 / 布局变化）后重新打标记；展开折叠与会话内新增
+		// 节点由 MutationObserver 覆盖。file-open 只会改变高亮、不会重建节点，故不再监听。
+		this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleTaskFileHide(false)));
+	}
+
+	/** 路径是否为当前隐藏的任务文件（仅 all 档生效，供建议源过滤） */
+	private isTaskPathHidden(path: string): boolean {
+		if (this.settings.taskFileHideMode !== 'all') return false;
+		if (this.hiddenTodoRoots.some((root) => path === root || path.startsWith(root + '/'))) return true;
+		return this.hiddenTaskPaths.has(path);
+	}
+
+	/** 过滤建议结果：移除指向隐藏任务文件的条目（file / alias / block 等都带 file.path） */
+	private filterHiddenSuggestions(res: unknown): unknown {
+		if (!Array.isArray(res)) return res;
+		return res.filter((s) => {
+			if (!s || typeof s !== 'object') return true;
+			const file = (s as { file?: { path?: unknown } }).file;
+			if (file && typeof file.path === 'string' && this.isTaskPathHidden(file.path)) return false;
+			const p = (s as { path?: unknown }).path;
+			if (typeof p === 'string' && this.isTaskPathHidden(p)) return false;
+			return true;
+		});
+	}
+
+	/** 包装某个对象上的 getSuggestions（实例或原型）：结果过滤掉隐藏路径；可重复调用（先还原再包装） */
+	private wrapSuggestionSource(target: object): void {
+		const rec = target as Record<string, unknown>;
+		const orig = rec.getSuggestions;
+		if (typeof orig !== 'function') return;
+		const hadOwn = Object.prototype.hasOwnProperty.call(rec, 'getSuggestions');
+		const filter = (r: unknown): unknown => this.filterHiddenSuggestions(r);
+		rec.getSuggestions = function (this: unknown, ...args: unknown[]) {
+			const out = (orig as (...a: unknown[]) => unknown).apply(this, args);
+			if (out && typeof (out as Promise<unknown>).then === 'function') {
+				return (out as Promise<unknown>).then(filter);
+			}
+			return filter(out);
+		};
+		this.suggestionPatches.push({ target: rec, hadOwn, orig });
+	}
+
+	/** 给「快速切换」模态框与编辑器双链建议挂上过滤（均为 Obsidian 内部结构，全部 try/catch 隔离） */
+	private installSuggestionHiding(): void {
+		this.restoreSuggestionPatches();
+		try {
+			const internal = (this.app as unknown as {
+				internalPlugins?: { getPluginById?: (id: string) => unknown };
+			}).internalPlugins;
+			const switcher = internal?.getPluginById?.('switcher') as
+				| { instance?: { QuickSwitcherModal?: { prototype?: object } } }
+				| undefined;
+			const proto = switcher?.instance?.QuickSwitcherModal?.prototype;
+			if (proto) this.wrapSuggestionSource(proto);
+
+			const editorSuggest = (this.app.workspace as unknown as {
+				editorSuggest?: { suggests?: unknown[] };
+			}).editorSuggest;
+			if (Array.isArray(editorSuggest?.suggests)) {
+				for (const s of editorSuggest.suggests) if (s && typeof s === 'object') this.wrapSuggestionSource(s);
+			}
+		} catch (e) {
+			console.error('[Dashboard] failed to install suggestion filters', e);
+		}
+	}
+
+	/** 还原所有被包装的 getSuggestions（插件停用时调用） */
+	private restoreSuggestionPatches(): void {
+		for (const p of this.suggestionPatches) {
+			if (p.hadOwn) p.target.getSuggestions = p.orig;
+			else delete p.target.getSuggestions;
+		}
+		this.suggestionPatches = [];
+	}
+
+	/** 设置页切换「隐藏任务文件」后立即生效 */
+	applyTaskFileHide(): void {
+		this.syncTaskFileSearchFilters();
+		this.bindTaskFileObserver();
+		this.refreshTaskFileDomHiding();
+	}
+
+	/** 是否为插件管理的任务文件：TODO 文件夹内的 md，或项目文件夹内带任务 frontmatter
+	 *  （顶层「状态」）的 md。project-*.md 是项目配置，项目文件夹里的其他笔记也不算任务文件。 */
+	private isTaskFilePath(path: string): boolean {
+		if (!path.endsWith('.md')) return false;
+		for (const candidate of todoTaskFolderCandidates(this.settings.projectsFolder, this.settings.todoTaskFolder)) {
+			const folder = candidate ? this.app.vault.getAbstractFileByPath(candidate) : null;
+			if (folder instanceof TFolder && path.startsWith(folder.path + '/')) return true;
+		}
+
+		const rootPath = this.settings.projectsFolder || '';
+		const rootFolder = rootPath ? this.app.vault.getAbstractFileByPath(rootPath) : null;
+		const projectRoot = rootFolder instanceof TFolder ? rootFolder.path : '';
+		if (!projectRoot || !path.startsWith(projectRoot + '/')) return false;
+		const name = path.split('/').pop() ?? '';
+		if (name.startsWith('project-')) return false;
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (!(file instanceof TFile)) return false;
+		const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+		return !!fm && Object.prototype.hasOwnProperty.call(fm, '状态');
+	}
+
+	/** 同步状态：两档都隐藏任务文件；仅 all 档额外写入「排除的文件」
+	 *  （逐个任务文件路径 + TODO 文件夹），让搜索 / 双链 / 快速切换也找不到。
+	 *  项目文件夹本身与其他笔记不再隐藏。 */
+	private syncTaskFileSearchFilters(): void {
+		const mode = this.settings.taskFileHideMode || 'off';
+		this.hiddenTaskPaths.clear();
+		this.hiddenTodoRoots = [];
+		let desired: string[] = [];
+
+		if (mode !== 'off') {
+			// TODO 文件夹（其下都视为任务文件，可整夹隐藏）
+			for (const candidate of todoTaskFolderCandidates(this.settings.projectsFolder, this.settings.todoTaskFolder)) {
+				const folder = candidate ? this.app.vault.getAbstractFileByPath(candidate) : null;
+				if (folder instanceof TFolder && !this.hiddenTodoRoots.includes(folder.path)) {
+					this.hiddenTodoRoots.push(folder.path);
+				}
+			}
+
+			// 项目文件夹内只收集真正的任务文件；其他笔记保持可见
+			const rootPath = this.settings.projectsFolder || '';
+			const rootFolder = rootPath ? this.app.vault.getAbstractFileByPath(rootPath) : null;
+			const projectRoot = rootFolder instanceof TFolder ? rootFolder.path : '';
+			if (projectRoot) {
+				for (const file of this.app.vault.getMarkdownFiles()) {
+					if (!file.path.startsWith(projectRoot + '/')) continue;
+					if (!this.isTaskFilePath(file.path)) continue;
+					this.hiddenTaskPaths.add(file.path);
+				}
+			}
+
+			if (mode === 'all') {
+				desired = Array.from(this.hiddenTaskPaths);
+				for (const root of this.hiddenTodoRoots) desired.push(root + '/');
+			}
+		}
+
+		const prevTracked = Array.isArray(this.settings.taskFileHideFilters) ? this.settings.taskFileHideFilters : [];
+		const ok = this.writeTaskFileSearchFilters(desired, prevTracked);
+		if (mode === 'all' && !ok && !this.taskFileApiWarned) {
+			this.taskFileApiWarned = true;
+			new Notice(t('settings.taskFileHideApiUnavailable'));
+		}
+		if (ok) {
+			const changed = prevTracked.length !== desired.length || prevTracked.some((p, i) => p !== desired[i]);
+			if (changed) {
+				this.settings.taskFileHideFilters = desired;
+				void this.saveSettings();
+			}
+		}
+	}
+
+	/**
+	 * 把 desired 写入「排除的文件」，并移出 tracked（上次由本插件写入的路径）。
+	 * 使用与主题切换相同的内部配置接口（Obsidian 未提供公开 API），全部 try/catch 包裹。
+	 */
+	private writeTaskFileSearchFilters(desired: string[], tracked: string[]): boolean {
+		const vault = this.app.vault as unknown as {
+			getConfig?: (key: string) => unknown;
+			setConfig?: (key: string, value: unknown) => void;
+		};
+		if (typeof vault.getConfig !== 'function' || typeof vault.setConfig !== 'function') return false;
+		try {
+			const current = vault.getConfig('userIgnoreFilters');
+			const arr: string[] = Array.isArray(current)
+				? current.filter((p): p is string => typeof p === 'string')
+				: [];
+			const trackedSet = new Set(Array.isArray(tracked) ? tracked : []);
+			const next = arr.filter((p) => !trackedSet.has(p));
+			for (const p of desired) if (!next.includes(p)) next.push(p);
+			const changed = next.length !== arr.length || next.some((p, i) => p !== arr[i]);
+			if (changed) vault.setConfig('userIgnoreFilters', next);
+			return true;
+		} catch (e) {
+			console.error('[Dashboard] failed to update excluded files', e);
+			return false;
+		}
+	}
+
+	/** 清除文件树上的隐藏标记（不触碰 Obsidian 自身的节点） */
+	private clearTaskFileDomMarks(): void {
+		const doc = this.app.workspace.containerEl.ownerDocument;
+		doc.querySelectorAll('.ad-hide-task-file').forEach((el) => el.classList.remove('ad-hide-task-file'));
+	}
+
+	/** 给文件树中命中的任务文件（及 TODO 文件夹）打标记类（off 档仅清理） */
+	private refreshTaskFileDomHiding(): void {
+		// 只清理自己打过标记的文件树节点，避免每次都对整个文档做 querySelectorAll
+		const explorer = this.app.workspace.containerEl.querySelector<HTMLElement>('.nav-files-container');
+		if (!explorer) return;
+		explorer.querySelectorAll('.ad-hide-task-file').forEach((el) => el.classList.remove('ad-hide-task-file'));
+		if (this.settings.taskFileHideMode === 'off' || (!this.hiddenTaskPaths.size && this.hiddenTodoRoots.length === 0)) return;
+		explorer.querySelectorAll<HTMLElement>('.nav-file-title[data-path], .nav-folder-title[data-path]').forEach((title) => {
+			const path = title.getAttribute('data-path');
+			if (!path) return;
+			const isTodoFolder = this.hiddenTodoRoots.includes(path);
+			if (!isTodoFolder && !this.hiddenTaskPaths.has(path)) return;
+			title.classList.add('ad-hide-task-file');
+			title.closest('.tree-item')?.classList.add('ad-hide-task-file');
+			title.closest('.nav-file')?.classList.add('ad-hide-task-file');
+			// TODO 文件夹节点：连同 .nav-folder 一起隐藏，否则标题隐藏后子项仍会露出
+			if (isTodoFolder) title.closest('.nav-folder')?.classList.add('ad-hide-task-file');
+		});
+	}
+
+	/** 监听文件树容器的增删（展开/折叠目录时补打标记） */
+	private bindTaskFileObserver(): void {
+		if (this.settings.taskFileHideMode === 'off') {
+			this.taskFileObserver?.disconnect();
+			this.taskFileObserver = null;
+			this.taskFileObservedRoot = null;
+			return;
+		}
+		const root = this.app.workspace.containerEl.querySelector<HTMLElement>('.nav-files-container');
+		if (!root) return;
+		if (this.taskFileObserver && this.taskFileObservedRoot === root) return;
+		this.taskFileObserver?.disconnect();
+		// 只有「新增了带 data-path 的文件/文件夹标题」才需要补标记；文件树里其它
+		// childList 变化（徽标、拖拽占位、装饰节点等）直接忽略，避免每次全树重扫。
+		this.taskFileObserver = new MutationObserver((records) => {
+			for (const rec of records) {
+				for (const node of Array.from(rec.addedNodes)) {
+					if (node.nodeType !== 1 /* ELEMENT_NODE；避免跨窗口引用全局 Node */) continue;
+					const el = node as HTMLElement;
+					if (
+						el.matches('.nav-file-title[data-path], .nav-folder-title[data-path]') ||
+						el.querySelector('.nav-file-title[data-path], .nav-folder-title[data-path]')
+					) {
+						this.scheduleTaskFileHide(false);
+						return;
+					}
+				}
+			}
+		});
+		this.taskFileObserver.observe(root, { childList: true, subtree: true });
+		this.taskFileObservedRoot = root;
+	}
+
+	private scheduleTaskFileHide(includeSearch = true): void {
+		if (this.taskFileApplyTimer !== null) window.clearTimeout(this.taskFileApplyTimer);
+		this.taskFileApplyTimer = window.setTimeout(() => {
+			this.taskFileApplyTimer = null;
+			this.bindTaskFileObserver();
+			if (includeSearch) this.syncTaskFileSearchFilters();
+			this.refreshTaskFileDomHiding();
+		}, 120);
 	}
 
 	private async activateView(): Promise<void> {

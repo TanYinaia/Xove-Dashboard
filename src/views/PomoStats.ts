@@ -30,7 +30,7 @@ const YEAR_MAX_WEEKS = 53;
 
 /** SVG 命名空间元素创建（趋势图手绘用） */
 function svgEl<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameMap[K] {
-	return document.createElementNS('http://www.w3.org/2000/svg', tag);
+	return createSvg(tag);
 }
 
 function pad2(n: number): string {
@@ -343,9 +343,9 @@ export class PomoStatsBoard {
 			const base = y(0);
 			const area = svgEl('polygon');
 			area.setAttribute('points', [
-				`${pts[0]!.cx},${base}`,
+				`${pts[0].cx},${base}`,
 				...pts.map((p) => `${p.cx},${p.cy}`),
-				`${pts[pts.length - 1]!.cx},${base}`,
+				`${pts[pts.length - 1].cx},${base}`,
 			].join(' '));
 			area.setAttribute('class', 'ps-trend__area');
 			svg.appendChild(area);
@@ -407,7 +407,7 @@ export class PomoStatsBoard {
 				track.addClass('ps-tl__track--empty');
 				return;
 			}
-			for (const b of bars as PomoBar[]) {
+			for (const b of bars) {
 				const bar = track.createDiv({ cls: 'ps-tl__bar' });
 				bar.style.left = ((b.m0 / 1440) * 100).toFixed(3) + '%';
 				bar.style.width = Math.max(0.6, ((b.m1 - b.m0) / 1440) * 100).toFixed(3) + '%';

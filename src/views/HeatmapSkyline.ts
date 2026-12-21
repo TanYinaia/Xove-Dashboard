@@ -197,11 +197,11 @@ export class HeatmapSkyline {
 	/** 命中测试：按深度逆序（最近的先测），与绘制顺序相反 */
 	private hitTest(x: number, y: number): number {
 		for (let k = this.order.length; k-- > 0;) {
-			const i = this.order[k]!;
+			const i = this.order[k];
 			const o = i * QUAD_FLOATS;
 			if (this.pointInQuad(o, x, y)) return i;
-			if ((this.faces[i]! & 1) && this.pointInQuad(o + 8, x, y)) return i;
-			if ((this.faces[i]! & 2) && this.pointInQuad(o + 16, x, y)) return i;
+			if ((this.faces[i] & 1) && this.pointInQuad(o + 8, x, y)) return i;
+			if ((this.faces[i] & 2) && this.pointInQuad(o + 16, x, y)) return i;
 		}
 		return -1;
 	}
@@ -210,10 +210,10 @@ export class HeatmapSkyline {
 		const p = this.quads;
 		let sign = 0;
 		for (let k = 0; k < 4; k++) {
-			const ax = p[o + k * 2]!;
-			const ay = p[o + k * 2 + 1]!;
-			const bx = p[o + ((k + 1) % 4) * 2]!;
-			const by = p[o + ((k + 1) % 4) * 2 + 1]!;
+			const ax = p[o + k * 2];
+			const ay = p[o + k * 2 + 1];
+			const bx = p[o + ((k + 1) % 4) * 2];
+			const by = p[o + ((k + 1) % 4) * 2 + 1];
 			const cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
 			if (Math.abs(cross) < 1e-9) continue;
 			const s = cross > 0 ? 1 : -1;
@@ -264,7 +264,7 @@ export class HeatmapSkyline {
 		const cam = morphCamera(e);
 		const heights = new Float32Array(cells.length);
 		for (let i = 0; i < cells.length; i++) {
-			const c = cells[i]!;
+			const c = cells[i];
 			heights[i] = riseAt(this.animT, c.week, weeks, c.day) * barHeight(c.count, max);
 		}
 		const colors = this.readColors();
@@ -336,20 +336,20 @@ export class HeatmapSkyline {
 
 		// 画家算法：按深度升序（远 → 近）
 		const order = cells.map((_, i) => i).sort((a, b) => {
-			const ca = cellAt(cells[a]!.week, cells[a]!.day);
-			const cb = cellAt(cells[b]!.week, cells[b]!.day);
+			const ca = cellAt(cells[a].week, cells[a].day);
+			const cb = cellAt(cells[b].week, cells[b].day);
 			return depthOf(cam, ca.cx, ca.cy) - depthOf(cam, cb.cx, cb.cy);
 		});
 		this.order = order;
 
 		for (const i of order) {
-			const c = cells[i]!;
+			const c = cells[i];
 			// 聚焦：窗口外的周越远越先淡出（边界处柔和过渡），完全透明则跳过不画
 			const fade = this.fadeAt(c.week, focusLeft, focusRight, zk);
 			if (fade < 0.02) continue;
 			ctx.globalAlpha = fade;
 			const { x0, y0, x1, y1 } = cellAt(c.week, c.day);
-			const z = heights[i]!;
+			const z = heights[i];
 			const o = i * QUAD_FLOATS;
 
 			// 顶面
@@ -370,7 +370,7 @@ export class HeatmapSkyline {
 			if (tall > 0.6 && sideX > 0.5) f |= 2;
 			this.faces[i] = f;
 
-			const [r, g, b] = colors[c.level] ?? colors[0]!;
+			const [r, g, b] = colors[c.level] ?? colors[0];
 			if (f & 1) {
 				ctx.beginPath();
 				this.quadPath(ctx, o + 8, 0);
@@ -424,17 +424,17 @@ export class HeatmapSkyline {
 	private quadPath(ctx: CanvasRenderingContext2D, o: number, r: number): void {
 		const p = this.quads;
 		if (r < 0.3) {
-			ctx.moveTo(p[o]!, p[o + 1]!);
-			ctx.lineTo(p[o + 2]!, p[o + 3]!);
-			ctx.lineTo(p[o + 4]!, p[o + 5]!);
-			ctx.lineTo(p[o + 6]!, p[o + 7]!);
+			ctx.moveTo(p[o], p[o + 1]);
+			ctx.lineTo(p[o + 2], p[o + 3]);
+			ctx.lineTo(p[o + 4], p[o + 5]);
+			ctx.lineTo(p[o + 6], p[o + 7]);
 			ctx.closePath();
 			return;
 		}
-		ctx.moveTo((p[o + 6]! + p[o]!) / 2, (p[o + 7]! + p[o + 1]!) / 2);
+		ctx.moveTo((p[o + 6] + p[o]) / 2, (p[o + 7] + p[o + 1]) / 2);
 		for (let k = 0; k < 4; k++) {
 			const a = (k + 1) % 4;
-			ctx.arcTo(p[o + k * 2]!, p[o + k * 2 + 1]!, p[o + a * 2]!, p[o + a * 2 + 1]!, r);
+			ctx.arcTo(p[o + k * 2], p[o + k * 2 + 1], p[o + a * 2], p[o + a * 2 + 1], r);
 		}
 		ctx.closePath();
 	}
@@ -454,13 +454,13 @@ export class HeatmapSkyline {
 			if (p[1] > maxy) maxy = p[1];
 		};
 		for (let i = 0; i < cells.length; i++) {
-			const c = cells[i]!;
+			const c = cells[i];
 			if (c.week < fromWeek || c.week >= toWeek) continue;
 			const x0 = c.week * pxPitch + MIN_GAP_COL / 2;
 			const y0 = c.day * pyPitch + MIN_GAP_ROW / 2;
 			const x1 = x0 + CELL_W;
 			const y1 = y0 + CELL_H;
-			const z = heights[i]!;
+			const z = heights[i];
 			add(x0, y0, z); add(x1, y0, z); add(x0, y1, z); add(x1, y1, z);
 			add(x0, y0, 0); add(x1, y0, 0); add(x0, y1, 0); add(x1, y1, 0);
 		}
@@ -498,7 +498,7 @@ export class HeatmapSkyline {
 			ctx.textBaseline = 'bottom';
 			let edge = -Infinity;
 			for (let w = 0; w < months.length; w++) {
-				const m = months[w]!;
+				const m = months[w];
 				if (w > 0 && m === months[w - 1]) continue;
 				const label = opts.monthNames[m] ?? '';
 				if (!label) continue;
@@ -521,7 +521,7 @@ export class HeatmapSkyline {
 			// 前缘 y = 末行底边 + 0.35 的标签留白
 			const frontY = 6 * pyPitch + MIN_GAP_ROW / 2 + CELL_H + 0.35;
 			for (let w = 0; w < months.length; w++) {
-				const m = months[w]!;
+				const m = months[w];
 				if (w > 0 && m === months[w - 1]) continue;
 				const label = opts.monthNames[m] ?? '';
 				if (!label) continue;
@@ -554,7 +554,7 @@ export class HeatmapSkyline {
 	private alpha(rgba: string, k: number): string {
 		const m = /rgba?\(([^)]+)\)/.exec(rgba);
 		if (!m) return rgba;
-		const parts = m[1]!.split(',').map((v) => Number(v.trim()));
+		const parts = m[1].split(',').map((v) => Number(v.trim()));
 		return `rgba(${parts[0]},${parts[1]},${parts[2]},${((parts[3] ?? 1) * k).toFixed(3)})`;
 	}
 
@@ -598,7 +598,7 @@ export class HeatmapSkyline {
 		p.fillStyle = color;
 		p.fillRect(0, 0, 1, 1);
 		const d = p.getImageData(0, 0, 1, 1).data;
-		if (d[3]! < 8) return null;
-		return [d[0]!, d[1]!, d[2]!];
+		if (d[3] < 8) return null;
+		return [d[0], d[1], d[2]];
 	}
 }

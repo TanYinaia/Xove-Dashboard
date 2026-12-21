@@ -85,6 +85,13 @@ export function calcNextRemindDate(task: TaskItem, today: Date = new Date()): st
  *  更早日期完成的已完成任务不混入今天的列表（避免历史完成项反复出现在 TODO 里）。 */
 export function getTodayUniverse(tasks: TaskItem[], today: string = todayStr(), keepDone: boolean = false): TaskItem[] {
 	return tasks.filter((t) => {
+		// 独立 TODO：只有「任务时间」，没有开始/截止/重复语义
+		if (t.kind === 'todo') {
+			if (t.completeTime && t.completeTime.startsWith(today)) return true;
+			if (t.status === '已完成') return false;
+			if (!t.todoDate) return true;
+			return t.todoDate <= today;
+		}
 		if (t.status === '已取消') return false;
 		if (t.completeTime && t.completeTime.startsWith(today)) return true; // 今天完成的（含 keepDone 开启时展示）
 		if (t.status === '已完成') return false; // 更早完成的已完成任务不属于今天
@@ -126,6 +133,20 @@ export function getTodayTasks(tasks: TaskItem[], today: string = todayStr(), kee
 	});
 }
 
+/** Whether a 待办 task should auto-advance to 进行中 because its task date has arrived.
+ *  今日节点已标记「完成」或「不做」的任务不受影响。 */
+export function shouldAutoStartTask(t: TaskItem, today: string = todayStr()): boolean {
+	// TODO 不参与项目状态体系，永远不会自动变成「进行中」
+	if (t.kind === 'todo') return false;
+	if (t.status !== '待办') return false;
+	// 今日已完成（重复任务完成后仍保留待办状态）不再自动开始
+	if (t.completeTime && t.completeTime.startsWith(today)) return false;
+	const node = t.dailyNodes && t.dailyNodes[today];
+	if (node && (node.s === 'done' || node.s === 'skip')) return false;
+	const taskDate = t.startDate ?? t.remindDate ?? t.dueDate;
+	return !!taskDate && taskDate <= today;
+}
+
 /** "Done today" = whole task 已完成, OR today's daily node is done,
  *  OR a recurring task already advanced today (完成时间 == today). */
 export function isDoneToday(t: TaskItem, today: string = todayStr()): boolean {
@@ -160,4 +181,64 @@ export function urgencyMeta(priority: TaskItem['priority']): { label: string; ke
 		case '不重要不紧急': return { label: t('modal.urgNone'), key: 'none' };
 		default: return null;
 	}
+}
+
+/** 按父子关系重排后的任务条目（供 TODO 卡片缩进展示） */
+export interface ParentOrderedTask {
+	task: TaskItem;
+	/** 层级：0 = 顶层任务，子任务依次 +1 */
+	depth: number;
+	/** 直接子任务数量（父任务行用于提示） */
+	childCount: number;
+	/** 父任务名称；顶层任务为空字符串 */
+	parentName: string;
+}
+
+/**
+ * 按「父任务」字段把任务排成父子层级：
+ * - 顶层任务保持传入顺序（调用方先按完成/逾期/优先级排好）；
+ * - 子任务紧跟其父任务之后，深度优先；同级保持传入顺序；
+ * - 父任务不在当前列表中的子任务按顶层任务展示；
+ * - 同名任务优先匹配同一项目内的父任务；循环引用只输出一次，不会死循环。
+ */
+export function orderTasksWithParent(tasks: TaskItem[]): ParentOrderedTask[] {
+	const byName = new Map<string, TaskItem[]>();
+	for (const task of tasks) {
+		const arr = byName.get(task.content) ?? [];
+		arr.push(task);
+		byName.set(task.content, arr);
+	}
+
+	const parentOf = (child: TaskItem): TaskItem | null => {
+		if (!child.parent) return null;
+		const candidates = byName.get(child.parent);
+		if (!candidates || candidates.length === 0) return null;
+		const parent = candidates.find((c) => c.projectId === child.projectId) ?? candidates[0] ?? null;
+		return parent === child ? null : parent;
+	};
+
+	const childrenOf = new Map<TaskItem, TaskItem[]>();
+	const roots: TaskItem[] = [];
+	for (const task of tasks) {
+		const parent = parentOf(task);
+		if (!parent) { roots.push(task); continue; }
+		const kids = childrenOf.get(parent) ?? [];
+		kids.push(task);
+		childrenOf.set(parent, kids);
+	}
+
+	const out: ParentOrderedTask[] = [];
+	const emitted = new Set<TaskItem>();
+	const emit = (task: TaskItem, depth: number, parentName: string): void => {
+		if (emitted.has(task)) return;
+		emitted.add(task);
+		const kids = (childrenOf.get(task) ?? []).filter((k) => !emitted.has(k));
+		out.push({ task, depth, childCount: kids.length, parentName });
+		for (const kid of kids) emit(kid, depth + 1, task.content);
+	};
+
+	for (const root of roots) emit(root, 0, '');
+	// 循环引用中的任务没有可达的顶层根：按原顺序补在末尾，保证一条都不丢
+	for (const task of tasks) if (!emitted.has(task)) emit(task, 0, '');
+	return out;
 }

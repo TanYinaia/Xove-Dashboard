@@ -14,6 +14,9 @@ test('taskFromFm yields safe defaults on empty frontmatter', () => {
 	const t = taskFromFm({}, '', 'proj/t.md', 'proj');
 	assert.equal(t.id, 'proj/t.md');
 	assert.equal(t.content, 't');
+	assert.equal(t.kind, 'project');
+	assert.equal(t.todoDate, null);
+	assert.equal(t.todoDone, false);
 	assert.equal(t.status, '待办');
 	assert.equal(t.priority, null);
 	assert.equal(t.type, '普通');
@@ -238,4 +241,30 @@ test('priorityWeight orders priorities and defaults', () => {
 	assert.equal(priorityWeight('紧急不重要'), 2);
 	assert.equal(priorityWeight('不重要不紧急'), 3);
 	assert.equal(priorityWeight(null), 4);
+});
+
+/* ---- TODO task model ---- */
+
+test('taskFromFm 识别 TODO 标记并归一为单一任务时间', () => {
+	const t = taskFromFm({
+		TODO: true,
+		状态: '进行中',
+		开始日期: '2026-08-01',
+		截止日期: '2026-08-03',
+		类型: '重复',
+		父任务: 'X',
+		前置任务: ['Y'],
+	}, '', 'TODO/a.md', '');
+	assert.equal(t.kind, 'todo');
+	assert.equal(t.todoDate, '2026-08-03');
+	assert.equal(t.todoDone, false);
+	assert.equal(t.startDate, null);
+	assert.equal(t.dueDate, null);
+	assert.equal(t.status, '待办');
+	assert.equal(t.type, '普通');
+	assert.equal(t.repeatRule, null);
+	assert.equal(t.projectId, '');
+	assert.equal(t.parent, '');
+	assert.deepEqual(t.deps, []);
+	assert.equal(t.isOverdue, true);
 });

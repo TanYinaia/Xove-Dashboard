@@ -29,7 +29,7 @@ export function yamlScalar(value: string): string {
 		value.endsWith(':') ||
 		value.includes(' #') ||
 		value.trim() !== value ||
-		/^[#\-?&*!|>'"%@`\[\]{},]/.test(value);
+		/^[#\-?&*!|>'"%@`[\]{},]/.test(value);
 	return unsafe ? JSON.stringify(value) : value;
 }
 
@@ -69,7 +69,7 @@ export function applyFrontmatterUpdates(lines: string[], updates: Record<string,
 					lines.splice(i, 1);
 					i--;
 				} else {
-					lines[i] = `${key}: ${fmValue(updates[key] as string)}`;
+					lines[i] = `${key}: ${fmValue(updates[key])}`;
 				}
 				done.add(key);
 			}

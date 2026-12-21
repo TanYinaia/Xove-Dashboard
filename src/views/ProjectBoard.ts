@@ -62,7 +62,8 @@ export class ProjectBoard {
 	private calSel: string = '';
 	private sortCol: string = '';
 	private sortDir: 'asc' | 'desc' = 'asc';
-	private taskListFilter: string = 'all';
+	/** 列表视图状态多选筛选；空数组 = 全部（不筛选） */
+	private taskListFilters: string[] = [];
 	private collapsedParents: Set<string> = new Set();
 	private highlightedBar: Element | null = null;
 	private highlightedRow: HTMLElement | null = null;
@@ -139,7 +140,8 @@ export class ProjectBoard {
 		this.currentPage = 'project';
 
 		this.currentProjects = projects;
-		this.currentTasks = allTasks;
+		// 独立 TODO 任务不属于任何项目，仅主页卡片展示，不进入项目总览
+		this.currentTasks = allTasks.filter((t) => t.kind !== 'todo');
 		this.applyProjectOrder();
 		this.ganttStatusFilter = (this.plugin.settings.poGanttStatusFilter || []) as TaskStatus[];
 		// 恢复上次记忆的甘特图时间粒度（日/周/月/季度），默认周
@@ -176,7 +178,7 @@ export class ProjectBoard {
 	/** 把期望视图收敛到「已启用」集合；该视图被关闭时回退到第一个启用视图 */
 	private effectiveView(wanted: string): string {
 		const enabled = this.enabledViews();
-		return enabled.includes(wanted) ? wanted : enabled[0]!;
+		return enabled.includes(wanted) ? wanted : enabled[0];
 	}
 
 	/** Re-render only the main content panels (tabs + panels) */
@@ -225,7 +227,7 @@ export class ProjectBoard {
 		// Render only the ACTIVE panel up front. The other tabs are built lazily when
 		// first opened — avoids building Gantt SVG + calendar + kanban all
 		// at once on every open (perf).
-		this.renderPanel(this.currentView, panels[this.currentView]!, filteredTasks);
+		this.renderPanel(this.currentView, panels[this.currentView], filteredTasks);
 
 		// Tab switch (lazy-render target panel)
 		tabs.addEventListener('click', (e) => {
@@ -398,6 +400,7 @@ export class ProjectBoard {
 		const activeRegion = stack.createDiv({ cls: 'po-side-region po-side-region--active' });
 		const activeScroll = activeRegion.createDiv({ cls: 'po-side-scroll' });
 		activeProjects.forEach((p) => this.buildSidebarItem(activeScroll, p, false, sidebar));
+		this.wireSidebarReorder(activeScroll, sidebar);
 
 		const archRegion = stack.createDiv({ cls: 'po-side-region po-side-region--archived' });
 		const archScroll = archRegion.createDiv({ cls: 'po-side-scroll' });
@@ -412,6 +415,7 @@ export class ProjectBoard {
 		} else {
 			archList.createDiv({ cls: 'po-sidebar__empty', text: t('ui.noArchivedProjects') });
 		}
+		this.wireSidebarReorder(archList, sidebar);
 
 		// 底部：已归档切换按钮（箭头翻转 + 数量 pill）+ 新建项目
 		const bottom = sidebar.createDiv({ cls: 'po-side-bottom' });
@@ -472,36 +476,100 @@ export class ProjectBoard {
 			});
 			menu.showAtMouseEvent(e);
 		});
-		// Drag & drop reorder
+		// Drag & drop reorder：条目只负责发起拖拽并携带索引；
+		// 落点判定（上/下半区插入线、列表末尾）统一在列表容器层，见 wireSidebarReorder
 		item.draggable = true;
-		item.dataset.projIdx = String(this.currentProjects.indexOf(p));
 		item.addEventListener('dragstart', (e) => {
 			e.dataTransfer?.setData('text/proj-idx', String(this.currentProjects.indexOf(p)));
 			item.addClass('po-sidebar__item--dragging');
 		});
-		item.addEventListener('dragend', () => item.removeClass('po-sidebar__item--dragging'));
-		item.addEventListener('dragover', (e) => { e.preventDefault(); item.addClass('po-sidebar__item--drag-over'); });
-		item.addEventListener('dragleave', () => item.removeClass('po-sidebar__item--drag-over'));
-		item.addEventListener('drop', (e) => {
+		item.addEventListener('dragend', () => {
+			item.removeClass('po-sidebar__item--dragging');
+			this.clearSidebarDropMarks(sidebar);
+		});
+	}
+
+	/** 清除侧栏内所有拖拽插入指示（插入线 / 悬停高亮），拖拽结束或取消时调用 */
+	private clearSidebarDropMarks(sidebar: HTMLElement): void {
+		sidebar.querySelectorAll('.po-sidebar__item--drop-before, .po-sidebar__item--drop-after, .po-sidebar__item--drag-over')
+			.forEach((el) => el.removeClass('po-sidebar__item--drop-before', 'po-sidebar__item--drop-after', 'po-sidebar__item--drag-over'));
+		sidebar.querySelectorAll('.po-side-drop-end').forEach((el) => el.removeClass('po-side-drop-end'));
+	}
+
+	/** 按指针 Y 计算列表插入位置：返回应插到其前面的条目；指针低于所有条目中点时返回 null（= 列表末尾） */
+	private sidebarInsertTarget(container: HTMLElement, clientY: number): HTMLElement | null {
+		const items = Array.from(container.querySelectorAll<HTMLElement>(':scope > .po-sidebar__item'));
+		for (const it of items) {
+			const r = it.getBoundingClientRect();
+			if (clientY < r.top + r.height / 2) return it;
+		}
+		return null;
+	}
+
+	/**
+	 * 为侧栏列表容器接入拖拽逻辑：
+	 *  - 项目排序（text/proj-idx）：悬停时按指针在条目上/下半区显示插入线，支持插入到任意两个项目之间及列表末尾；
+	 *  - 任务跨项目移动（text/task-id）：悬停条目高亮，落下后移动任务。
+	 */
+	private wireSidebarReorder(container: HTMLElement, sidebar: HTMLElement): void {
+		container.addEventListener('dragover', (e) => {
+			const dt = e.dataTransfer;
+			if (!dt) return;
+			if (dt.types.includes('text/proj-idx')) {
+				e.preventDefault();
+				dt.dropEffect = 'move';
+				this.clearSidebarDropMarks(sidebar);
+				const before = this.sidebarInsertTarget(container, e.clientY);
+				if (before) {
+					const r = before.getBoundingClientRect();
+					before.addClass(e.clientY < r.top + r.height / 2 ? 'po-sidebar__item--drop-before' : 'po-sidebar__item--drop-after');
+				} else {
+					const items = Array.from(container.querySelectorAll<HTMLElement>(':scope > .po-sidebar__item'));
+					const last = items[items.length - 1];
+					if (last) last.addClass('po-sidebar__item--drop-after');
+					else container.addClass('po-side-drop-end');
+				}
+			} else if (dt.types.includes('text/task-id')) {
+				const item = (e.target as HTMLElement).closest('.po-sidebar__item');
+				if (item && container.contains(item)) {
+					e.preventDefault();
+					dt.dropEffect = 'move';
+					container.querySelectorAll('.po-sidebar__item--drag-over').forEach((el) => el.removeClass('po-sidebar__item--drag-over'));
+					item.addClass('po-sidebar__item--drag-over');
+				}
+			}
+		});
+		container.addEventListener('dragleave', (e) => {
+			if (!container.contains(e.relatedTarget as Node)) this.clearSidebarDropMarks(sidebar);
+		});
+		container.addEventListener('drop', (e) => {
 			e.preventDefault();
-			item.removeClass('po-sidebar__item--drag-over');
 			// 跨项目移动：从甘特图「任务名称」行拖来的任务
 			const taskId = e.dataTransfer?.getData('text/task-id');
 			if (taskId) {
-				void this.moveTaskToProject(taskId, p.name, sidebar);
+				const item = (e.target as HTMLElement).closest<HTMLElement>('.po-sidebar__item');
+				const proj = item?.dataset.proj;
+				if (proj) void this.moveTaskToProject(taskId, proj, sidebar);
 				return;
 			}
 			const fromIdx = parseInt(e.dataTransfer?.getData('text/proj-idx') || '-1');
-			const toIdx = this.currentProjects.indexOf(p);
-			if (fromIdx < 0 || fromIdx === toIdx) return;
-			const moved = this.currentProjects.splice(fromIdx, 1)[0];
-			if (moved) {
-				// Account for the shift after removal: when dragging down
-				// (fromIdx < toIdx) the target's index moved one left, so we
-				// insert at toIdx - 1 to land in the intended slot.
-				const insertAt = fromIdx < toIdx ? toIdx - 1 : toIdx;
-				this.currentProjects.splice(insertAt, 0, moved);
+			if (fromIdx < 0 || fromIdx >= this.currentProjects.length) return;
+			// 落点 → currentProjects 中的目标索引（插入到该索引处之前）
+			const before = this.sidebarInsertTarget(container, e.clientY);
+			let toIdx: number;
+			if (before && before.dataset.proj) {
+				toIdx = this.currentProjects.findIndex((pp) => pp.name === before.dataset.proj);
+			} else {
+				const items = Array.from(container.querySelectorAll<HTMLElement>(':scope > .po-sidebar__item'));
+				const lastName = items.length ? items[items.length - 1].dataset.proj : undefined;
+				const lastIdx = lastName ? this.currentProjects.findIndex((pp) => pp.name === lastName) : -1;
+				toIdx = lastIdx >= 0 ? lastIdx + 1 : this.currentProjects.length;
 			}
+			if (toIdx < 0 || toIdx === fromIdx || toIdx === fromIdx + 1) return; // 落回原位，无变化
+			const moved = this.currentProjects.splice(fromIdx, 1)[0];
+			if (!moved) return;
+			if (fromIdx < toIdx) toIdx--; // 移除后目标索引左移一位
+			this.currentProjects.splice(toIdx, 0, moved);
 			this.renderSidebar(sidebar);
 			this.renderPanels();
 			// Persist the new project order so it survives switching views
@@ -598,7 +666,8 @@ export class ProjectBoard {
 		// 异步扫描期间用户可能已切页；渲染前重校验，避免把项目页内容渲染进其它页面。
 		if (this.currentPage !== 'project' || !this.boardEl) return;
 		this.currentProjects = projects;
-		this.currentTasks = allTasks;
+		// 独立 TODO 任务不属于任何项目，仅主页卡片展示，不进入项目总览
+		this.currentTasks = allTasks.filter((t) => t.kind !== 'todo');
 		this.applyProjectOrder();
 
 		// Re-render sidebar and panels
@@ -655,7 +724,7 @@ export class ProjectBoard {
 			const pi = projOrder.indexOf(t.projectId);
 			if (pi >= 0) {
 				if (!byProject[t.projectId]) byProject[t.projectId] = [];
-				byProject[t.projectId]!.push(t);
+				byProject[t.projectId].push(t);
 			} else {
 				ungrouped.push(t);
 			}
@@ -1099,7 +1168,8 @@ export class ProjectBoard {
 				delete lr.dataset.dropZone;
 				dropLine.removeClass('po-gantt__drop-line--on');
 			});
-			lr.addEventListener('drop', async (e) => {
+			lr.addEventListener('drop', (e) => {
+				void (async () => {
 				e.preventDefault();
 				const draggedId = e.dataTransfer?.getData('text/task-id');
 				const zone = lr.dataset.dropZone || 'top';
@@ -1144,6 +1214,7 @@ export class ProjectBoard {
 				this.plugin.settings.poTaskOrder = ids;
 				void this.plugin.saveSettings();
 				this.renderPanels();
+				})();
 			});
 
 			labelRows.push(lr);
@@ -1388,14 +1459,16 @@ export class ProjectBoard {
 		const toolbar = section.createDiv({ cls: 'po-toolbar' });
 		toolbar.createSpan({ cls: 'po-toolbar__label', text: UI_TEXT.filter });
 		const statusFilters = [
-			{ key: 'all', label: UI_TEXT.all },
 			{ key: '待办', label: MODAL_TEXT.stTodo },
 			{ key: '进行中', label: MODAL_TEXT.stInProgress },
 			{ key: '已阻塞', label: MODAL_TEXT.stBlocked },
 			{ key: '已完成', label: MODAL_TEXT.stDone },
 		];
+		// 「全部」= 清空筛选；其余状态可多选（集合为空同样视为全部）
+		const allChip = toolbar.createEl('button', { cls: 'po-chip' + (this.taskListFilters.length === 0 ? ' is-active' : ''), text: UI_TEXT.all });
+		allChip.dataset.filter = 'all';
 		statusFilters.forEach((f) => {
-			const chip = toolbar.createEl('button', { cls: 'po-chip' + (f.key === this.taskListFilter ? ' is-active' : ''), text: f.label });
+			const chip = toolbar.createEl('button', { cls: 'po-chip' + (this.taskListFilters.includes(f.key) ? ' is-active' : ''), text: f.label });
 			chip.dataset.filter = f.key;
 		});
 
@@ -1448,19 +1521,15 @@ export class ProjectBoard {
 		applySort();
 
 		// ---- 窗口化渲染：只创建可视区行，避免上千任务一次性渲染全部 DOM ----
-		const FILTER_KEYS: Record<string, (st: string) => boolean> = {
-			'all': () => true,
-			'待办': (st) => st === '待办',
-			'进行中': (st) => st === '进行中',
-			'已阻塞': (st) => st === '已阻塞',
-			'已完成': (st) => st === '已完成',
-		};
+		// 多选状态筛选：空集合 = 全部
+		const matchStatusFilter = (st: string): boolean =>
+			this.taskListFilters.length === 0 || this.taskListFilters.includes(st);
 		const ROW_HEIGHT_FALLBACK = 33;
 		const OVERSCAN = 10;
 		let rowHeight = ROW_HEIGHT_FALLBACK;
 		let rowHeightMeasured = false;
 		// 可见项 = 过滤后的任务；orig 保留在原 sortedTasks 中的下标，供与甘特条按索引联动
-		let visible = filterWithOrig(sortedTasks, (t) => FILTER_KEYS[this.taskListFilter]?.(t.status) ?? true);
+		let visible = filterWithOrig(sortedTasks, (t) => matchStatusFilter(t.status));
 		// 全量行槽位（null = 未挂载），供甘特点击回链高亮
 		const rows: (HTMLElement | null)[] = new Array<HTMLElement | null>(sortedTasks.length).fill(null);
 		let lastRendered: number[] = [];
@@ -1541,19 +1610,30 @@ export class ProjectBoard {
 			if (arrow) arrow.textContent = this.sortDir === 'asc' ? ' ↑' : ' ↓';
 
 			applySort();
-			visible = filterWithOrig(sortedTasks, (t) => FILTER_KEYS[this.taskListFilter]?.(t.status) ?? true);
+			visible = filterWithOrig(sortedTasks, (t) => matchStatusFilter(t.status));
 			wrap.scrollTop = 0;
 			renderWindow();
 		});
 
-		// Filter click
+		// Filter click（多选：点击状态切换选中；点击「全部」清空筛选）
 		toolbar.addEventListener('click', (e) => {
 			const chip = (e.target as HTMLElement).closest('.po-chip') as HTMLElement;
 			if (!chip) return;
-			toolbar.querySelectorAll('.po-chip').forEach((c) => c.removeClass('is-active'));
-			chip.addClass('is-active');
-			this.taskListFilter = chip.dataset.filter ?? 'all';
-			visible = filterWithOrig(sortedTasks, (t) => FILTER_KEYS[this.taskListFilter]?.(t.status) ?? true);
+			const key = chip.dataset.filter ?? 'all';
+			if (key === 'all') {
+				this.taskListFilters = [];
+			} else if (this.taskListFilters.includes(key)) {
+				this.taskListFilters = this.taskListFilters.filter((k) => k !== key);
+			} else {
+				this.taskListFilters = [...this.taskListFilters, key];
+			}
+			toolbar.querySelectorAll<HTMLElement>('.po-chip').forEach((c) => {
+				const f = c.dataset.filter ?? '';
+				c.toggleClass('is-active', f === 'all'
+					? this.taskListFilters.length === 0
+					: this.taskListFilters.includes(f));
+			});
+			visible = filterWithOrig(sortedTasks, (t) => matchStatusFilter(t.status));
 			wrap.scrollTop = 0;
 			renderWindow();
 		});
@@ -1750,7 +1830,7 @@ export class ProjectBoard {
 						st.addEventListener('click', (ev2) => {
 							ev2.stopPropagation();
 							const next = node && node.s === 'done' ? 'todo' : 'done';
-							void this.setDailyNode(task, d, next as 'done' | 'todo');
+							void this.setDailyNode(task, d, next);
 						});
 						line.createSpan({ cls: 'po-cal__daily-note', text: node?.n || '' });
 						d = addDays(d, 1);
@@ -2059,7 +2139,7 @@ export class ProjectBoard {
 			/** 当日溢出面板：点 +N 从该行下方铺开全宽面板，只列出覆盖「这一天」的被隐藏任务（数字与徽标一致） */
 			function openRowOverflow(r: number, ds: string): void {
 				const key = r + '|' + ds;
-				const existing = days.querySelector('.po-cal__rowover') as HTMLElement | null;
+				const existing = days.querySelector<HTMLElement>('.po-cal__rowover');
 				if (existing) {
 					existing.remove();
 					if (overflowKey === key) { overflowKey = null; return; }
@@ -2126,7 +2206,7 @@ export class ProjectBoard {
 					el.style.top = ((tops[r] ?? 0) + topPx) + 'px';
 				});
 			};
-			requestAnimationFrame(() => repositionBars());
+			window.requestAnimationFrame(() => repositionBars());
 			calResizeObserver = new ResizeObserver(() => repositionBars());
 			calResizeObserver.observe(days);
 		};

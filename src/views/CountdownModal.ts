@@ -1,6 +1,6 @@
 import { App, Modal } from 'obsidian';
 import { MODAL_TEXT, UI_TEXT } from '../constants';
-import { getLang, t } from '../i18n';
+import { getLang, t, tArr } from '../i18n';
 import type { CountdownSettings } from '../settings';
 
 const MAX_COUNTDOWNS = 5;
@@ -16,6 +16,7 @@ export function countdownModes(): Array<{ v: NonNullable<CountdownSettings['mode
 		{ v: 'year', label: t('modal.cdModeYear') },
 		{ v: 'month', label: t('modal.cdModeMonth') },
 		{ v: 'day', label: t('modal.cdModeDay') },
+		{ v: 'week', label: t('modal.cdModeWeek') },
 	];
 }
 
@@ -73,12 +74,12 @@ export class CountdownModal extends Modal {
 			name.value = cfg.eventName;
 			name.placeholder = t('modal.cdEventPlaceholder');
 			name.addEventListener('input', () => {
-				const cur = this.list[i]!;
+				const cur = this.list[i];
 				this.list[i] = { ...cur, eventName: name.value.trim() || defaultEventName() };
 			});
 
 			// 倒计时粒度：按年（默认，保持旧数据行为）/ 按月 / 按日
-			const mode = fields.createEl('select', { cls: 'ad-modal-input ad-cd-mode' }) as HTMLSelectElement;
+			const mode = fields.createEl('select', { cls: 'ad-modal-input ad-cd-mode' });
 			for (const m of countdownModes()) {
 				const opt = mode.createEl('option', { text: m.label });
 				opt.value = m.v;
@@ -89,28 +90,41 @@ export class CountdownModal extends Modal {
 			const date = fields.createEl('input', { cls: 'ad-modal-input ad-cd-date', type: 'date' });
 			date.value = cfg.targetDate;
 			date.addEventListener('input', () => {
-				const cur = this.list[i]!;
+				const cur = this.list[i];
 				this.list[i] = { ...cur, targetDate: date.value || '2027-01-01' };
 			});
 
 			// 按月：只选「日」。固定存成 2000-01-dd（1 月恒有 31 天，合法不溢出），渲染侧只取 getDate()
-			const daySel = fields.createEl('select', { cls: 'ad-modal-input ad-cd-day' }) as HTMLSelectElement;
+			const daySel = fields.createEl('select', { cls: 'ad-modal-input ad-cd-day' });
 			for (let d = 1; d <= 31; d++) {
 				daySel.createEl('option', { text: String(d) }).value = String(d);
 			}
 			const dayMatch = /-(\d{1,2})$/.exec((cfg.targetDate ?? '').trim());
-			daySel.value = dayMatch ? String(parseInt(dayMatch[1]!, 10)) : '1';
+			daySel.value = dayMatch ? String(parseInt(dayMatch[1], 10)) : '1';
 			daySel.addEventListener('change', () => {
-				const cur = this.list[i]!;
+				const cur = this.list[i];
 				const dd = daySel.value.padStart(2, '0');
 				this.list[i] = { ...cur, targetDate: `2000-01-${dd}` };
 			});
 
-			// 按日：每日目标时刻；旧数据缺省 23:59（等价旧版「到今天结束」）
-			const time = fields.createEl('input', { cls: 'ad-modal-input ad-cd-time', type: 'time' }) as HTMLInputElement;
+			// 按周：选择每周的星期几（0=周日 … 6=周六，与 Date.getDay() 一致）
+			const weekdaySel = fields.createEl('select', { cls: 'ad-modal-input ad-cd-weekday' });
+			const weekdayNames = tArr('status.weekShort');
+			for (let d = 0; d <= 6; d++) {
+				const opt = weekdaySel.createEl('option', { text: weekdayNames[d] ?? String(d) });
+				opt.value = String(d);
+			}
+			weekdaySel.value = String(typeof cfg.weekday === 'number' ? cfg.weekday : 1);
+			weekdaySel.addEventListener('change', () => {
+				const cur = this.list[i];
+				this.list[i] = { ...cur, weekday: parseInt(weekdaySel.value, 10) };
+			});
+
+			// 按日 / 按周共用的目标时刻；缺省 23:59（等价旧版「到今天结束」）
+			const time = fields.createEl('input', { cls: 'ad-modal-input ad-cd-time', type: 'time' });
 			time.value = cfg.targetTime ?? '23:59';
 			time.addEventListener('input', () => {
-				const cur = this.list[i]!;
+				const cur = this.list[i];
 				this.list[i] = { ...cur, targetTime: time.value || '23:59' };
 			});
 
@@ -133,42 +147,53 @@ export class CountdownModal extends Modal {
 				const isYear = mode.value === 'year';
 				const isMonth = mode.value === 'month';
 				const isDay = mode.value === 'day';
+				const isWeek = mode.value === 'week';
 				date.style.display = isYear ? '' : 'none';
 				daySel.style.display = isMonth ? '' : 'none';
-				time.style.display = isDay ? '' : 'none';
+				weekdaySel.style.display = isWeek ? '' : 'none';
+				time.style.display = isDay || isWeek ? '' : 'none';
 				date.disabled = !isYear;
 				daySel.disabled = !isMonth;
-				time.disabled = !isDay;
+				weekdaySel.disabled = !isWeek;
+				time.disabled = !(isDay || isWeek);
 				daySel.title = isMonth ? t('modal.cdMonthDayOnly') : '';
-				time.title = isDay ? t('modal.cdDayTimeHint') : '';
+				time.title = isDay ? t('modal.cdDayTimeHint') : isWeek ? t('modal.cdWeekTimeHint') : '';
 			};
 			// 重复勾选框状态随粒度联动
 			const syncRepeat = () => {
-				const cyclic = mode.value === 'month' || mode.value === 'day';
+				const cyclic = mode.value === 'month' || mode.value === 'day' || mode.value === 'week';
 				if (cyclic) {
 					// 周期模式天然重复：锁定勾选、置灰，并把数据置为 true（语义统一）
 					checkbox.checked = true;
 					checkbox.disabled = true;
 					label.classList.add('is-locked');
-					label.title = mode.value === 'month' ? t('modal.cdRepeatLockedMonth') : t('modal.cdRepeatLockedDay');
-					const cur = this.list[i]!;
+					label.title = mode.value === 'month'
+						? t('modal.cdRepeatLockedMonth')
+						: mode.value === 'day'
+							? t('modal.cdRepeatLockedDay')
+							: t('modal.cdRepeatLockedWeek');
+					const cur = this.list[i];
 					if (!cur.repeat) this.list[i] = { ...cur, repeat: true };
 				} else {
-					checkbox.checked = !!this.list[i]!.repeat;
+					checkbox.checked = !!this.list[i].repeat;
 					checkbox.disabled = false;
 					label.classList.remove('is-locked');
 					label.title = t('modal.cdRepeatYearHint');
 				}
 			};
 			checkbox.addEventListener('change', () => {
-				const cur = this.list[i]!;
+				const cur = this.list[i];
 				this.list[i] = { ...cur, repeat: checkbox.checked };
 			});
 			syncTargetControl();
 			syncRepeat();
 			mode.addEventListener('change', () => {
-				const cur = this.list[i]!;
-				this.list[i] = { ...cur, mode: mode.value as CountdownSettings['mode'] };
+				const cur = this.list[i];
+				const nextMode = mode.value as CountdownSettings['mode'];
+				// 首次切到按周：补一个默认星期（周一），避免数据缺省导致选择器与卡片不一致
+				const weekday = nextMode === 'week' && typeof cur.weekday !== 'number' ? 1 : cur.weekday;
+				this.list[i] = { ...cur, mode: nextMode, weekday };
+				if (typeof weekday === 'number') weekdaySel.value = String(weekday);
 				syncTargetControl();
 				syncRepeat();
 			});

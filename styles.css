@@ -3219,12 +3219,7 @@ body.is-mobile .ad-banner__bar { opacity: 1; transform: none; }
 
 /* ============================================================
    任务文件隐藏（设置 → 任务与项目 → 隐藏任务文件）
-   两档都会隐藏文件树条目；插件给节点加 .ad-hide-task-file 标记后才生效。
-   这是界面级实现（Obsidian 无公开 API 隐藏文件树条目），仅影响显示，不影响 Vault 读取。
+   样式由 main.ts 在运行时按隐藏路径生成（<head> 里的 #ad-hide-task-files），
+   因为文件树是懒渲染的，静态类名标记无法覆盖展开后新增的节点。
+   这里不写死任何规则，仅影响显示、不影响 Vault 读取。
    ============================================================ */
-.nav-file-title.ad-hide-task-file,
-.nav-folder-title.ad-hide-task-file,
-.nav-file.ad-hide-task-file,
-.nav-folder.ad-hide-task-file,
-.tree-item.nav-file.ad-hide-task-file,
-.tree-item.nav-folder.ad-hide-task-file { display: none; }

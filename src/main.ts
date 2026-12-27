@@ -62,17 +62,16 @@ export default class Dashboard extends Plugin {
 	private pomoWriteChain: Promise<void> = Promise.resolve();
 
 	/* ---- 任务文件隐藏 ----
-	 * 只作用于插件管理的任务文件（项目文件夹内带任务 frontmatter 的 md + TODO 文件夹），
-	 * 项目文件夹里的其他笔记照常显示。两档都会从文件树隐藏任务文件（给节点打标记类）；
-	 * 「完全隐藏」档额外写入 Obsidian 内置的「排除的文件」（userIgnoreFilters），
+	 * 隐藏范围是整个项目根目录（连同各级子目录）与 TODO 文件夹：文件夹节点本身与其中的
+	 * 全部笔记一起隐藏。两档都从文件树隐藏（按文件夹路径生成样式表）；
+	 * 「完全隐藏」档额外把文件夹前缀写入 Obsidian 内置的「排除的文件」（userIgnoreFilters），
 	 * 让搜索 / 双链 / 关系图 / 快速切换也找不到。Obsidian 无公开 API 可隐藏文件树条目，
 	 * 这层是界面级实现，界面结构大改时可能失效，已做错误隔离，不影响插件数据读取。 */
-	/** 当前隐藏的任务文件路径（tree / all 两档都用于文件树标记与建议过滤） */
-	private hiddenTaskPaths = new Set<string>();
-	/** TODO 文件夹真实路径（新位置 + 兼容旧位置）；其下全部是任务文件，可整夹隐藏 */
-	private hiddenTodoRoots: string[] = [];
-	private taskFileObserver: MutationObserver | null = null;
-	private taskFileObservedRoot: HTMLElement | null = null;
+	/** 需要整体隐藏的文件夹（项目根目录 + 各级子目录 + TODO 文件夹），其下内容一并隐藏 */
+	private hiddenFolders: string[] = [];
+	/** 文件树隐藏用的可构造样式表：按隐藏路径生成选择器，随隐藏集合更新 */
+	private taskFileHideSheet: CSSStyleSheet | null = null;
+	private taskFileHideSheetDoc: Document | null = null;
 	private taskFileApplyTimer: number | null = null;
 	/** 「排除的文件」接口不可用的提示只弹一次 */
 	private taskFileApiWarned = false;
@@ -236,14 +235,11 @@ export default class Dashboard extends Plugin {
 
 	onunload(): void {
 		// 插件停用：清理界面标记与「排除的文件」中由本插件写入的条目
-		this.taskFileObserver?.disconnect();
-		this.taskFileObserver = null;
-		this.taskFileObservedRoot = null;
+		this.clearTaskFileHideStyle();
 		if (this.taskFileApplyTimer !== null) {
 			window.clearTimeout(this.taskFileApplyTimer);
 			this.taskFileApplyTimer = null;
 		}
-		this.clearTaskFileDomMarks();
 		this.restoreSuggestionPatches();
 		const tracked = Array.isArray(this.settings.taskFileHideFilters) ? this.settings.taskFileHideFilters : [];
 		this.writeTaskFileSearchFilters([], tracked);
@@ -749,24 +745,22 @@ export default class Dashboard extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			this.installSuggestionHiding();
 			this.applyTaskFileHide();
-			this.bindTaskFileObserver();
 		});
-		const resync = (): void => this.scheduleTaskFileHide(true);
+		const resync = (): void => this.scheduleTaskFileHide();
 		this.registerEvent(this.app.vault.on('create', resync));
 		this.registerEvent(this.app.vault.on('rename', resync));
 		this.registerEvent(this.app.vault.on('delete', resync));
 		// 初次打开时任务文件的 frontmatter 缓存可能尚未就绪，索引完成后补一次
 		this.registerEvent(this.app.metadataCache.on('resolved', resync));
-		// 文件树被整体重建（侧栏开关 / 布局变化）后重新打标记；展开折叠与会话内新增
-		// 节点由 MutationObserver 覆盖。file-open 只会改变高亮、不会重建节点，故不再监听。
-		this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleTaskFileHide(false)));
+		// 布局变化（侧栏开关 / 标签切换）时重新挂上动态样式表：其它插件可能整体重置
+		// adoptedStyleSheets，重挂一次成本极低（只替换规则文本）
+		this.registerEvent(this.app.workspace.on('layout-change', () => this.applyTaskFileHideStyle()));
 	}
 
-	/** 路径是否为当前隐藏的任务文件（仅 all 档生效，供建议源过滤） */
+	/** 路径是否位于隐藏文件夹内（仅 all 档生效，供建议源过滤） */
 	private isTaskPathHidden(path: string): boolean {
 		if (this.settings.taskFileHideMode !== 'all') return false;
-		if (this.hiddenTodoRoots.some((root) => path === root || path.startsWith(root + '/'))) return true;
-		return this.hiddenTaskPaths.has(path);
+		return this.hiddenFolders.some((root) => path === root || path.startsWith(root + '/'));
 	}
 
 	/** 过滤建议结果：移除指向隐藏任务文件的条目（file / alias / block 等都带 file.path） */
@@ -835,65 +829,39 @@ export default class Dashboard extends Plugin {
 	/** 设置页切换「隐藏任务文件」后立即生效 */
 	applyTaskFileHide(): void {
 		this.syncTaskFileSearchFilters();
-		this.bindTaskFileObserver();
-		this.refreshTaskFileDomHiding();
+		this.applyTaskFileHideStyle();
 	}
 
-	/** 是否为插件管理的任务文件：TODO 文件夹内的 md，或项目文件夹内带任务 frontmatter
-	 *  （顶层「状态」）的 md。project-*.md 是项目配置，项目文件夹里的其他笔记也不算任务文件。 */
-	private isTaskFilePath(path: string): boolean {
-		if (!path.endsWith('.md')) return false;
-		for (const candidate of todoTaskFolderCandidates(this.settings.projectsFolder, this.settings.todoTaskFolder)) {
-			const folder = candidate ? this.app.vault.getAbstractFileByPath(candidate) : null;
-			if (folder instanceof TFolder && path.startsWith(folder.path + '/')) return true;
+	/** 递归收集文件夹本身及其各级子文件夹（去重），供整体隐藏 */
+	private collectFolderTree(folder: TFolder, acc: string[]): void {
+		if (!acc.includes(folder.path)) acc.push(folder.path);
+		for (const child of folder.children) {
+			if (child instanceof TFolder) this.collectFolderTree(child, acc);
 		}
-
-		const rootPath = this.settings.projectsFolder || '';
-		const rootFolder = rootPath ? this.app.vault.getAbstractFileByPath(rootPath) : null;
-		const projectRoot = rootFolder instanceof TFolder ? rootFolder.path : '';
-		if (!projectRoot || !path.startsWith(projectRoot + '/')) return false;
-		const name = path.split('/').pop() ?? '';
-		if (name.startsWith('project-')) return false;
-		const file = this.app.vault.getAbstractFileByPath(path);
-		if (!(file instanceof TFile)) return false;
-		const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-		return !!fm && Object.prototype.hasOwnProperty.call(fm, '状态');
 	}
 
-	/** 同步状态：两档都隐藏任务文件；仅 all 档额外写入「排除的文件」
-	 *  （逐个任务文件路径 + TODO 文件夹），让搜索 / 双链 / 快速切换也找不到。
-	 *  项目文件夹本身与其他笔记不再隐藏。 */
+	/** 同步隐藏集合：两档都隐藏项目根目录（含各级子目录）与 TODO 文件夹——文件夹节点本身
+	 *  和里面的笔记（任务 / 非任务）一起消失；仅 all 档再把文件夹前缀写进「排除的文件」，
+	 *  让搜索 / 双链 / 快速切换也找不到其中的内容（按文件夹前缀，而不是逐文件）。 */
 	private syncTaskFileSearchFilters(): void {
 		const mode = this.settings.taskFileHideMode || 'off';
-		this.hiddenTaskPaths.clear();
-		this.hiddenTodoRoots = [];
+		this.hiddenFolders = [];
 		let desired: string[] = [];
 
 		if (mode !== 'off') {
-			// TODO 文件夹（其下都视为任务文件，可整夹隐藏）
-			for (const candidate of todoTaskFolderCandidates(this.settings.projectsFolder, this.settings.todoTaskFolder)) {
-				const folder = candidate ? this.app.vault.getAbstractFileByPath(candidate) : null;
-				if (folder instanceof TFolder && !this.hiddenTodoRoots.includes(folder.path)) {
-					this.hiddenTodoRoots.push(folder.path);
-				}
-			}
-
-			// 项目文件夹内只收集真正的任务文件；其他笔记保持可见
+			// 项目根目录 + 各级子目录
 			const rootPath = this.settings.projectsFolder || '';
 			const rootFolder = rootPath ? this.app.vault.getAbstractFileByPath(rootPath) : null;
-			const projectRoot = rootFolder instanceof TFolder ? rootFolder.path : '';
-			if (projectRoot) {
-				for (const file of this.app.vault.getMarkdownFiles()) {
-					if (!file.path.startsWith(projectRoot + '/')) continue;
-					if (!this.isTaskFilePath(file.path)) continue;
-					this.hiddenTaskPaths.add(file.path);
-				}
+			if (rootFolder instanceof TFolder) this.collectFolderTree(rootFolder, this.hiddenFolders);
+
+			// TODO 文件夹：默认在项目根目录下，兼容旧版仓库根目录的同名文件夹
+			for (const candidate of todoTaskFolderCandidates(this.settings.projectsFolder, this.settings.todoTaskFolder)) {
+				const folder = candidate ? this.app.vault.getAbstractFileByPath(candidate) : null;
+				if (folder instanceof TFolder) this.collectFolderTree(folder, this.hiddenFolders);
 			}
 
-			if (mode === 'all') {
-				desired = Array.from(this.hiddenTaskPaths);
-				for (const root of this.hiddenTodoRoots) desired.push(root + '/');
-			}
+			// 「排除的文件」按文件夹前缀写（结尾带 /），Obsidian 会连带排除整个文件夹
+			if (mode === 'all') desired = this.hiddenFolders.map((path) => path + '/');
 		}
 
 		const prevTracked = Array.isArray(this.settings.taskFileHideFilters) ? this.settings.taskFileHideFilters : [];
@@ -938,72 +906,59 @@ export default class Dashboard extends Plugin {
 		}
 	}
 
-	/** 清除文件树上的隐藏标记（不触碰 Obsidian 自身的节点） */
-	private clearTaskFileDomMarks(): void {
+	/**
+	 * 文件树隐藏：把需要整体隐藏的文件夹路径写成 CSS 规则，挂到文档的可构造样式表上
+	 * （不注入 <style> 元素：Obsidian 插件规则禁止插件注入样式元素）。
+	 * 旧实现是「遍历文件树节点打标记类 + MutationObserver 补标记」，但 Obsidian 的文件树是
+	 * 懒渲染的：折叠目录的子项在展开时才插入，插入的又常是空的 children 容器，
+	 * 观察器拿不到带 data-path 的节点，于是展开目录后任务文件依旧可见、切换档位也没有变化。
+	 * 改成按 data-path 生成的规则后不再依赖渲染时机：任何时刻渲染出来的行都会被匹配到，
+	 * 目录展开 / 文件树重建 / 侧栏开关后都自动生效。
+	 */
+	private applyTaskFileHideStyle(): void {
 		const doc = this.app.workspace.containerEl.ownerDocument;
-		doc.querySelectorAll('.ad-hide-task-file').forEach((el) => el.classList.remove('ad-hide-task-file'));
-	}
-
-	/** 给文件树中命中的任务文件（及 TODO 文件夹）打标记类（off 档仅清理） */
-	private refreshTaskFileDomHiding(): void {
-		// 只清理自己打过标记的文件树节点，避免每次都对整个文档做 querySelectorAll
-		const explorer = this.app.workspace.containerEl.querySelector<HTMLElement>('.nav-files-container');
-		if (!explorer) return;
-		explorer.querySelectorAll('.ad-hide-task-file').forEach((el) => el.classList.remove('ad-hide-task-file'));
-		if (this.settings.taskFileHideMode === 'off' || (!this.hiddenTaskPaths.size && this.hiddenTodoRoots.length === 0)) return;
-		explorer.querySelectorAll<HTMLElement>('.nav-file-title[data-path], .nav-folder-title[data-path]').forEach((title) => {
-			const path = title.getAttribute('data-path');
-			if (!path) return;
-			const isTodoFolder = this.hiddenTodoRoots.includes(path);
-			if (!isTodoFolder && !this.hiddenTaskPaths.has(path)) return;
-			title.classList.add('ad-hide-task-file');
-			title.closest('.tree-item')?.classList.add('ad-hide-task-file');
-			title.closest('.nav-file')?.classList.add('ad-hide-task-file');
-			// TODO 文件夹节点：连同 .nav-folder 一起隐藏，否则标题隐藏后子项仍会露出
-			if (isTodoFolder) title.closest('.nav-folder')?.classList.add('ad-hide-task-file');
-		});
-	}
-
-	/** 监听文件树容器的增删（展开/折叠目录时补打标记） */
-	private bindTaskFileObserver(): void {
-		if (this.settings.taskFileHideMode === 'off') {
-			this.taskFileObserver?.disconnect();
-			this.taskFileObserver = null;
-			this.taskFileObservedRoot = null;
+		const paths = this.hiddenFolders;
+		if (this.settings.taskFileHideMode === 'off' || paths.length === 0) {
+			this.clearTaskFileHideStyle();
 			return;
 		}
-		const root = this.app.workspace.containerEl.querySelector<HTMLElement>('.nav-files-container');
-		if (!root) return;
-		if (this.taskFileObserver && this.taskFileObservedRoot === root) return;
-		this.taskFileObserver?.disconnect();
-		// 只有「新增了带 data-path 的文件/文件夹标题」才需要补标记；文件树里其它
-		// childList 变化（徽标、拖拽占位、装饰节点等）直接忽略，避免每次全树重扫。
-		this.taskFileObserver = new MutationObserver((records) => {
-			for (const rec of records) {
-				for (const node of Array.from(rec.addedNodes)) {
-					if (node.nodeType !== 1 /* ELEMENT_NODE；避免跨窗口引用全局 Node */) continue;
-					const el = node as HTMLElement;
-					if (
-						el.matches('.nav-file-title[data-path], .nav-folder-title[data-path]') ||
-						el.querySelector('.nav-file-title[data-path], .nav-folder-title[data-path]')
-					) {
-						this.scheduleTaskFileHide(false);
-						return;
-					}
-				}
-			}
+		// CSS 字符串转义：路径里的反斜杠与引号必须转义，否则生成的选择器会失效
+		const esc = (s: string): string => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+		const rules = paths.map((path) => {
+			const attr = `[data-path="${esc(path)}"]`;
+			// 标题节点 + 整行（:has 让缩进、间距与单击区域一并消失，子项随父行一起隐藏）
+			return `.nav-folder-title${attr}, .tree-item:has(> .nav-folder-title${attr})`;
 		});
-		this.taskFileObserver.observe(root, { childList: true, subtree: true });
-		this.taskFileObservedRoot = root;
+		if (!this.taskFileHideSheet || this.taskFileHideSheetDoc !== doc) {
+			this.clearTaskFileHideStyle();
+			this.taskFileHideSheet = new CSSStyleSheet();
+			this.taskFileHideSheetDoc = doc;
+		}
+		this.taskFileHideSheet.replaceSync(`${rules.join(',\n')} { display: none !important; }`);
+		// 其它插件/内置样式可能整体重置 adoptedStyleSheets，这里确保本插件的表始终在列表里
+		if (!doc.adoptedStyleSheets.includes(this.taskFileHideSheet)) {
+			doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, this.taskFileHideSheet];
+		}
 	}
 
-	private scheduleTaskFileHide(includeSearch = true): void {
+	/** 移除动态样式表（关闭隐藏 / 插件停用时调用） */
+	private clearTaskFileHideStyle(): void {
+		const sheet = this.taskFileHideSheet;
+		const doc = this.taskFileHideSheetDoc;
+		this.taskFileHideSheet = null;
+		this.taskFileHideSheetDoc = null;
+		if (!sheet || !doc) return;
+		if (doc.adoptedStyleSheets.includes(sheet)) {
+			doc.adoptedStyleSheets = doc.adoptedStyleSheets.filter((s) => s !== sheet);
+		}
+	}
+
+	private scheduleTaskFileHide(): void {
 		if (this.taskFileApplyTimer !== null) window.clearTimeout(this.taskFileApplyTimer);
 		this.taskFileApplyTimer = window.setTimeout(() => {
 			this.taskFileApplyTimer = null;
-			this.bindTaskFileObserver();
-			if (includeSearch) this.syncTaskFileSearchFilters();
-			this.refreshTaskFileDomHiding();
+			this.syncTaskFileSearchFilters();
+			this.applyTaskFileHideStyle();
 		}, 120);
 	}
 
